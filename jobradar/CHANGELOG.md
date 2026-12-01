@@ -1,5 +1,12 @@
 # Änderungen der Jobradar-App
 
+## 0.8.3
+
+- Eigene Quellen sind als Merkliste gekennzeichnet: In der Liste steht „Merkliste – wird nicht automatisch abgefragt“ statt „Aktiv“, dazu ein Link „Öffnen“ zur hinterlegten Adresse. Beim Anlegen und Bearbeiten sagt ein Hinweis, dass Jobradar nur Arbeitsagentur, Karriere.NRW und service.bund.de selbst durchsucht. Der Knopf heißt jetzt „+ Eigene Quelle“.
+- „Suche starten“ und die ersten Schritte zählen nur noch Quellen, die Jobradar abfragen kann. Ist nur eine eigene Quelle eingeschaltet, entsteht kein leerer Suchlauf mehr.
+- Der Typ einer angebundenen Quelle lässt sich beim Bearbeiten nicht mehr ändern; bisher hörte Jobradar danach stillschweigend auf, sie abzufragen.
+- `/api/sources` nennt je Quelle `searchable` und die Liste der angebundenen Quellen (`supported`).
+
 ## 0.8.2
 
 - Erste Schritte: Ohne Stellen zeigt die Liste drei Schritte mit Knöpfen (Suchprofil ausfüllen, Quelle einschalten, Suche starten) und hakt Erledigtes ab. Findet ein Suchlauf nichts, steht dort, was mehr Treffer bringt.
