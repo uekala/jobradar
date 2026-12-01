@@ -1,5 +1,10 @@
 # Änderungen der Jobradar-App
 
+## 0.8.5
+
+- Regeln und eigene Quellen löschen ohne Rückfrage: Der Eintrag ist sofort weg, die Meldung „… gelöscht“ hat acht Sekunden lang den Knopf „Rückgängig“, der ihn unverändert wieder anlegt. Bisher fragte ein Browserfenster „wirklich löschen?“, zurückholen ließ sich danach nichts.
+- Tastatur: In einem geöffneten Fenster (Stelle, Quelle, Regel, Suchprofil) bleibt die Tab-Taste im Fenster. Bisher wanderte der Fokus nach dem letzten Knopf auf die Seite dahinter.
+
 ## 0.8.4
 
 - Handy: Das Suchfeld über der Stellenliste nimmt die ganze Breite ein, Status und Score stehen nebeneinander darunter, die Sortierung in einer eigenen Zeile. Bisher teilte sich das Suchfeld die Zeile mit dem Status-Filter, und sein Hinweistext war abgeschnitten.
