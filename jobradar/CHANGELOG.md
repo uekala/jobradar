@@ -1,5 +1,15 @@
 # Änderungen der Jobradar-App
 
+## 0.8.2
+
+- Erste Schritte: Ohne Stellen zeigt die Liste drei Schritte mit Knöpfen (Suchprofil ausfüllen, Quelle einschalten, Suche starten) und hakt Erledigtes ab. Findet ein Suchlauf nichts, steht dort, was mehr Treffer bringt.
+- „Suche starten“ ohne eingeschaltete Quelle legt keinen leeren Suchlauf mehr an, sondern führt zur Einrichtung. Start, Ergebnis und Fehler eines Suchlaufs erscheinen zusätzlich als Meldung am unteren Rand.
+- Einrichtung: Das Suchprofil steht vor den Suchquellen, weil die Quellen seine Begriffe verwenden.
+- Quellen und Regeln: Der Name genügt, die technische ID wird daraus gebildet (Umlaute werden umgeschrieben). Eine neue Quelle oder Regel überschreibt keine vorhandene mit gleicher ID mehr.
+- Die Liste lädt alle Stellen statt nur der ersten 200; Suche und Filter erfassen damit die ganze Datenbank.
+- Schneller: Die Liste holt nur noch die angezeigten Felder (`/api/jobs?compact=true`, ohne Beschreibung und Rohdaten), und Antworten werden komprimiert übertragen.
+- Das Suchfeld passt mit seinem Hinweistext auf schmale Handys, das Statusschild oben bricht nicht mehr um, und Meldungen am unteren Rand nutzen auf dem Handy die volle Breite.
+
 ## 0.8.1
 
 - Reiter „Stellen / Bewerbungen / Einrichtung“ passen auch auf Handys mit 320 px Breite.
