@@ -62,3 +62,33 @@ def test_dashboard_has_views(tmp_path, monkeypatch):
             assert marker in html
     finally:
         client.__exit__(None, None, None)
+
+
+def test_compact_list_omits_long_fields(tmp_path, monkeypatch):
+    client = client_for(tmp_path, monkeypatch)
+    try:
+        response = client.post(
+            "/api/jobs",
+            json={"title": "Admin", "company": "Firma", "location": "Krefeld", "score": 70, "description": "x" * 5000},
+        )
+        assert response.status_code == 201
+        full = client.get("/api/jobs").json()["items"][0]
+        compact = client.get("/api/jobs?compact=true").json()["items"][0]
+        assert "description" in full
+        assert "description" not in compact
+        assert "raw_json" not in compact
+        assert {"id", "title", "company", "location", "status", "score", "last_seen_at"} <= compact.keys()
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_dashboard_is_compressed_and_guides_first_steps(tmp_path, monkeypatch):
+    client = client_for(tmp_path, monkeypatch)
+    try:
+        response = client.get("/", headers={"Accept-Encoding": "gzip"})
+        assert response.status_code == 200
+        assert response.headers.get("content-encoding") == "gzip"
+        assert "drei Schritte bis zur ersten Suche" in response.text
+        assert "starte rechts" not in response.text
+    finally:
+        client.__exit__(None, None, None)
