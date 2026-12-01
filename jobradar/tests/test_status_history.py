@@ -90,5 +90,7 @@ def test_dashboard_is_compressed_and_guides_first_steps(tmp_path, monkeypatch):
         assert response.headers.get("content-encoding") == "gzip"
         assert "drei Schritte bis zur ersten Suche" in response.text
         assert "starte rechts" not in response.text
+        # Das Statusschild darf auf dem Handy nicht über den Rand ragen: Die Kopfzeile bricht um.
+        assert ".top{flex-wrap:wrap}" in response.text
     finally:
         client.__exit__(None, None, None)
