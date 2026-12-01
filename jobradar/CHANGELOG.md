@@ -1,5 +1,11 @@
 # Änderungen der Jobradar-App
 
+## 0.8.4
+
+- Handy: Das Suchfeld über der Stellenliste nimmt die ganze Breite ein, Status und Score stehen nebeneinander darunter, die Sortierung in einer eigenen Zeile. Bisher teilte sich das Suchfeld die Zeile mit dem Status-Filter, und sein Hinweistext war abgeschnitten.
+- Behoben (seit 0.8.2): Auf dem Handy ragte das Statusschild „Letzter Suchlauf fehlgeschlagen“ über den rechten Rand, die Seite ließ sich dann seitlich verschieben. Passt das Schild nicht neben den Namen, rutscht es jetzt in eine eigene Zeile.
+- Bildschirmfotos in der README zeigen den aktuellen Stand (Reiter, Schnellknöpfe, Sortierung).
+
 ## 0.8.3
 
 - Eigene Quellen sind als Merkliste gekennzeichnet: In der Liste steht „Merkliste – wird nicht automatisch abgefragt“ statt „Aktiv“, dazu ein Link „Öffnen“ zur hinterlegten Adresse. Beim Anlegen und Bearbeiten sagt ein Hinweis, dass Jobradar nur Arbeitsagentur, Karriere.NRW und service.bund.de selbst durchsucht. Der Knopf heißt jetzt „+ Eigene Quelle“.
