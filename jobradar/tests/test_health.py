@@ -379,6 +379,26 @@ def test_search_run_reports_unsupported_enabled_sources_as_skipped(tmp_path, mon
 
 
 
+def test_sources_tell_whether_the_search_queries_them(tmp_path, monkeypatch):
+    client, _ = client_for(tmp_path, monkeypatch)
+    try:
+        for source_id, source_type in (("arbeitsagentur", "api"), ("bund", "web"), ("stepstone", "api")):
+            response = client.put(f"/api/sources/{source_id}", json={
+                "name": source_id, "source_type": source_type, "enabled": True, "queries": [], "config": {},
+            })
+            assert response.status_code == 200
+        listed = client.get("/api/sources").json()
+        searchable = {item["id"]: item["searchable"] for item in listed["items"]}
+        # Abgefragt wird nur, wofür es einen Adapter gibt und was als API angelegt ist.
+        assert searchable == {"arbeitsagentur": True, "bund": False, "stepstone": False}
+        assert listed["supported"] == ["arbeitsagentur", "bund", "karriere-nrw"]
+        page = client.get("/").text
+        assert "wird nicht automatisch abgefragt" in page
+        assert "+ Eigene Quelle" in page
+    finally:
+        client.__exit__(None, None, None)
+
+
 def test_job_detail_includes_explainable_score_breakdown(tmp_path, monkeypatch):
     client, _ = client_for(tmp_path, monkeypatch)
     try:
