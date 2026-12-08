@@ -37,3 +37,11 @@ updates:
       # Python-Version bleibt bei der gemeinsamen Version (3.14); nur Digest und Patch-Stände aktualisieren.
       - dependency-name: "python"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  - package-ecosystem: "pub"
+    directory: "/mobile/app"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "Europe/Berlin"
+    open-pull-requests-limit: 5

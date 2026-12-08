@@ -1,5 +1,13 @@
 # Änderungen der Jobradar-App
 
+## 0.9.0
+
+- **Handy-App koppeln.** Im eigenständigen Betrieb (Docker) gibt es unter Einrichtung die Karte „Handy-App“: „Handy koppeln“ zeigt einen QR-Code, den die Android-App scannt. Der Code gilt zehn Minuten und nur einmal.
+- Jedes Handy bekommt ein eigenes Token statt des Passworts der Oberfläche. Gespeichert wird nur dessen Hash; in der Liste der gekoppelten Geräte lässt es sich mit „Entfernen“ entziehen.
+- Neue Schnittstellen: `POST /api/pairing`, `POST /api/pair`, `GET /api/devices`, `DELETE /api/devices/{id}`, `DELETE /api/session`. `/api/meta` nennt mit `pairing`, ob die Kopplung angeboten wird.
+- Datenbankschema 5 (Tabelle `devices`); vor der Umstellung entsteht wie immer ein Backup.
+- Mit dieser Version ausgeliefert: helles Farbschema, wenn das Gerät hell eingestellt ist, und Rückfragen im eigenen Fenster statt im Browserdialog.
+
 ## 0.8.5
 
 - Regeln und eigene Quellen löschen ohne Rückfrage: Der Eintrag ist sofort weg, die Meldung „… gelöscht“ hat acht Sekunden lang den Knopf „Rückgängig“, der ihn unverändert wieder anlegt. Bisher fragte ein Browserfenster „wirklich löschen?“, zurückholen ließ sich danach nichts.

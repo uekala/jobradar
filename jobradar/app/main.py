@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .automation import last_scheduled_date, load_options, search_loop
@@ -33,6 +33,15 @@ from .backup import (
 )
 from .database import connect, database_is_ready, database_path, initialize_database
 from .importer import imported_details, run_import
+from .pairing import (
+    PAYLOAD_TYPE,
+    PAYLOAD_VERSION,
+    create_device,
+    device_for_token,
+    new_pairing_secret,
+    normalize_server_url,
+    redeem_pairing_secret,
+)
 from .scoring import evaluate_vacancy, evaluate_vacancy_detailed
 from .sources.arbeitsagentur import search_vacancies as search_arbeitsagentur
 from .sources.bund import search_vacancies as search_bund
@@ -143,7 +152,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.8.5",
+    version="0.9.0",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -176,6 +185,17 @@ def _basic_credentials(header: str | None) -> tuple[str, str]:
     return user, password
 
 
+def _bearer_token(header: str | None) -> str:
+    kind, _, value = (header or "").partition(" ")
+    return value.strip() if kind.lower() == "bearer" else ""
+
+
+def _note_login_failure(peer: str, recent: list[float], now: float) -> None:
+    if len(_LOGIN_FAILURES) > 1000:
+        _LOGIN_FAILURES.clear()
+    _LOGIN_FAILURES[peer] = [*recent, now]
+
+
 def _same_origin(request: Request) -> bool:
     """Schreibende Anfragen nur von der eigenen Seite, nicht von fremden Seiten im selben Browser."""
     site = request.headers.get("sec-fetch-site", "").lower()
@@ -203,6 +223,20 @@ async def web_login(request: Request, call_next):
         )
     if request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request):
         return JSONResponse({"detail": "Anfrage von einer fremden Seite abgelehnt."}, status_code=403)
+    # Die Handy-App löst hier ihren Kopplungscode ein; sie hat noch keine Anmeldung.
+    if request.url.path == "/api/pair" and request.method == "POST":
+        request.state.login_recent = recent
+        return await call_next(request)
+    bearer = _bearer_token(request.headers.get("authorization"))
+    if bearer:
+        # Gekoppeltes Handy: eigenes Token statt des Passworts der Oberfläche.
+        with connect() as db:
+            device_id = device_for_token(db, bearer, now_iso())
+        if device_id is None:
+            _note_login_failure(peer, recent, now)
+            return JSONResponse({"detail": "Dieses Handy ist nicht mehr gekoppelt."}, status_code=401)
+        request.state.device_id = device_id
+        return await call_next(request)
     user, given = _basic_credentials(request.headers.get("authorization"))
     expected_user = os.environ.get("JOBRADAR_WEB_USER", "").strip() or "jobradar"
     user_ok = hmac.compare_digest(user.encode(), expected_user.encode())
@@ -210,9 +244,7 @@ async def web_login(request: Request, call_next):
     if user_ok and password_ok:
         return await call_next(request)
     if user or given:
-        if len(_LOGIN_FAILURES) > 1000:
-            _LOGIN_FAILURES.clear()
-        _LOGIN_FAILURES[peer] = [*recent, now]
+        _note_login_failure(peer, recent, now)
     return JSONResponse(
         {"detail": "Anmeldung erforderlich."}, status_code=401,
         headers={"WWW-Authenticate": 'Basic realm="Jobradar", charset="UTF-8"'},
@@ -266,8 +298,108 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/meta")
-def metadata() -> dict[str, str]:
-    return {"name": "Jobradar", "version": app.version, "mode": "standalone"}
+def metadata() -> dict[str, Any]:
+    return {
+        "name": "Jobradar",
+        "version": app.version,
+        "mode": "standalone",
+        # Die Handy-App erreicht nur den eigenständigen Dienst, nicht Home-Assistant-Ingress.
+        "pairing": not os.environ.get("SUPERVISOR_TOKEN"),
+    }
+
+
+@app.get("/qrcode.js", include_in_schema=False)
+def qrcode_script() -> FileResponse:
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "static", "qrcode.js"),
+        media_type="text/javascript",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+# ---------- Handy-App ----------
+class PairingCreate(BaseModel):
+    server_url: str = Field(min_length=1, max_length=300)
+
+
+class PairRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    pairing_secret: str = Field(min_length=1, max_length=200)
+    device_name: str = Field(default="Handy", max_length=80)
+
+
+def _web_session_only(request: Request) -> None:
+    """Geräte verwalten darf nur die Oberfläche, kein gekoppeltes Handy."""
+    if getattr(request.state, "device_id", None):
+        raise HTTPException(status_code=403, detail="Geräte lassen sich nur in der Weboberfläche verwalten.")
+    if os.environ.get("SUPERVISOR_TOKEN"):
+        raise HTTPException(
+            status_code=409,
+            detail="Die Handy-App braucht den eigenständigen Jobradar (Docker), nicht die Home-Assistant-App.",
+        )
+
+
+@app.post("/api/pairing", status_code=201)
+def create_pairing(payload: PairingCreate, request: Request) -> dict[str, Any]:
+    """Neuer einmaliger Kopplungscode für die Handy-App; ein früherer wird ungültig."""
+    _web_session_only(request)
+    try:
+        server_url = normalize_server_url(payload.server_url)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    return {
+        "type": PAYLOAD_TYPE,
+        "version": PAYLOAD_VERSION,
+        "server_url": server_url,
+        "pairing_secret": new_pairing_secret(),
+        "expires_in": 600,
+    }
+
+
+@app.post("/api/pair", status_code=201)
+def pair_device(payload: PairRequest, request: Request) -> dict[str, Any]:
+    """Tauscht den Kopplungscode gegen ein Geräte-Token."""
+    if not redeem_pairing_secret(payload.pairing_secret):
+        recent = getattr(request.state, "login_recent", None)
+        if recent is not None:
+            peer = request.client.host if request.client else ""
+            _note_login_failure(peer, recent, time.monotonic())
+        raise HTTPException(
+            status_code=403,
+            detail="Der Kopplungscode ist abgelaufen oder schon benutzt. Erzeuge in Jobradar einen neuen.",
+        )
+    with connect() as db:
+        device = create_device(db, payload.device_name or "Handy", now_iso())
+    return {**device, "name": payload.device_name or "Handy", "version": app.version}
+
+
+@app.get("/api/devices")
+def list_devices(request: Request) -> dict[str, Any]:
+    _web_session_only(request)
+    with connect() as db:
+        rows = db.execute(
+            "SELECT id, name, created_at, last_seen_at FROM devices ORDER BY created_at DESC"
+        ).fetchall()
+    return {"items": [dict(row) for row in rows]}
+
+
+@app.delete("/api/devices/{device_id}", status_code=204)
+def delete_device(device_id: str, request: Request) -> None:
+    _web_session_only(request)
+    with connect() as db:
+        cursor = db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Gerät nicht gefunden")
+
+
+@app.delete("/api/session", status_code=204)
+def end_session(request: Request) -> None:
+    """Die Handy-App meldet sich ab: Ihr Token gilt danach nicht mehr."""
+    device_id = getattr(request.state, "device_id", None)
+    if not device_id:
+        raise HTTPException(status_code=400, detail="Nur für gekoppelte Handys.")
+    with connect() as db:
+        db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
 
 
 @app.get("/api/schedule")
