@@ -38,7 +38,7 @@ def test_backup_is_consistent_verified_and_private(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     info = backup.verify_backup(path)
     assert info["rows"]["jobs"] == 3
-    assert info["schema_version"] == "4"
+    assert info["schema_version"] == "5"
     assert not list(path.parent.glob("*.partial"))
 
 
