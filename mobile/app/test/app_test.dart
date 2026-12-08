@@ -314,6 +314,12 @@ void main() {
     await tester.tap(find.byIcon(Icons.tune));
     await tester.pumpAndSettle();
     expect(find.textContaining('Krefeld'), findsOneWidget);
+    // Die Regeln stehen unter Suchprofil und Quellen, also erst dorthin blättern.
+    await tester.scrollUntilVisible(
+      find.text('Noch keine Bewertungsregeln angelegt.'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('Noch keine Bewertungsregeln angelegt.'), findsOneWidget);
 
     await press(tester, 'Regel hinzufügen');
