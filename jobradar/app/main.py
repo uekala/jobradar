@@ -249,9 +249,20 @@ class RuleUpdate(BaseModel):
     data: dict[str, Any]
 
 
-# Die Oberfläche liegt als eigene Datei neben dem Code, damit sie sich wie eine
-# normale HTML-Seite bearbeiten lässt. Sie wird einmal beim Start gelesen.
-_PAGE = (Path(__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+# Die Oberfläche liegt als drei Dateien neben dem Code: Gerüst, Stil und Skript.
+# Beim Start werden sie zu einer Seite zusammengesetzt und so in einer Antwort
+# ausgeliefert – das hält Ingress, Anmeldung und Kompression unverändert.
+_STATIC = Path(__file__).parent / "static"
+
+
+def _load_page() -> str:
+    def read(name: str) -> str:
+        return (_STATIC / name).read_text(encoding="utf-8")
+
+    return read("index.html").replace("{{CSS}}", read("app.css")).replace("{{JS}}", read("app.js"))
+
+
+_PAGE = _load_page()
 
 
 @app.get("/", response_class=HTMLResponse)
