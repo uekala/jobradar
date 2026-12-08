@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .automation import last_scheduled_date, load_options, search_loop
@@ -32,6 +32,15 @@ from .backup import (
 )
 from .database import connect, database_is_ready, database_path, initialize_database
 from .importer import imported_details, run_import
+from .pairing import (
+    PAYLOAD_TYPE,
+    PAYLOAD_VERSION,
+    create_device,
+    device_for_token,
+    new_pairing_secret,
+    normalize_server_url,
+    redeem_pairing_secret,
+)
 from .scoring import evaluate_vacancy, evaluate_vacancy_detailed
 from .sources.arbeitsagentur import search_vacancies as search_arbeitsagentur
 from .sources.bund import search_vacancies as search_bund
@@ -142,7 +151,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.8.5",
+    version="0.9.0",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -175,6 +184,17 @@ def _basic_credentials(header: str | None) -> tuple[str, str]:
     return user, password
 
 
+def _bearer_token(header: str | None) -> str:
+    kind, _, value = (header or "").partition(" ")
+    return value.strip() if kind.lower() == "bearer" else ""
+
+
+def _note_login_failure(peer: str, recent: list[float], now: float) -> None:
+    if len(_LOGIN_FAILURES) > 1000:
+        _LOGIN_FAILURES.clear()
+    _LOGIN_FAILURES[peer] = [*recent, now]
+
+
 def _same_origin(request: Request) -> bool:
     """Schreibende Anfragen nur von der eigenen Seite, nicht von fremden Seiten im selben Browser."""
     site = request.headers.get("sec-fetch-site", "").lower()
@@ -202,6 +222,20 @@ async def web_login(request: Request, call_next):
         )
     if request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request):
         return JSONResponse({"detail": "Anfrage von einer fremden Seite abgelehnt."}, status_code=403)
+    # Die Handy-App löst hier ihren Kopplungscode ein; sie hat noch keine Anmeldung.
+    if request.url.path == "/api/pair" and request.method == "POST":
+        request.state.login_recent = recent
+        return await call_next(request)
+    bearer = _bearer_token(request.headers.get("authorization"))
+    if bearer:
+        # Gekoppeltes Handy: eigenes Token statt des Passworts der Oberfläche.
+        with connect() as db:
+            device_id = device_for_token(db, bearer, now_iso())
+        if device_id is None:
+            _note_login_failure(peer, recent, now)
+            return JSONResponse({"detail": "Dieses Handy ist nicht mehr gekoppelt."}, status_code=401)
+        request.state.device_id = device_id
+        return await call_next(request)
     user, given = _basic_credentials(request.headers.get("authorization"))
     expected_user = os.environ.get("JOBRADAR_WEB_USER", "").strip() or "jobradar"
     user_ok = hmac.compare_digest(user.encode(), expected_user.encode())
@@ -209,9 +243,7 @@ async def web_login(request: Request, call_next):
     if user_ok and password_ok:
         return await call_next(request)
     if user or given:
-        if len(_LOGIN_FAILURES) > 1000:
-            _LOGIN_FAILURES.clear()
-        _LOGIN_FAILURES[peer] = [*recent, now]
+        _note_login_failure(peer, recent, now)
     return JSONResponse(
         {"detail": "Anmeldung erforderlich."}, status_code=401,
         headers={"WWW-Authenticate": 'Basic realm="Jobradar", charset="UTF-8"'},
@@ -272,11 +304,13 @@ def dashboard() -> str:
 <section class="content" id="view-stellen" role="tabpanel" aria-labelledby="tab-stellen"><div class="panel"><div class="panel-head"><h3>Stellenangebote</h3><span class="muted" id="result-count">0 Treffer</span></div><div class="filters"><input id="search" type="search" aria-label="Stellen durchsuchen" placeholder="Position, Firma oder Ort …"><select id="status" aria-label="Nach Status filtern"><option value="">Alle Status</option><option value="neu">Neu</option><option value="gemerkt">Gemerkt</option><option value="beworben">Beworben</option><option value="absage">Absage</option><option value="verworfen">Verworfen</option></select><select id="minimum" aria-label="Mindest-Score"><option value="">Alle Scores</option><option value="55">Ab 55 Punkten</option><option value="70">Ab 70 Punkten</option><option value="85">Ab 85 Punkten</option></select><select id="sort" aria-label="Sortierung"><option value="score">Beste Treffer zuerst</option><option value="neu">Neueste zuerst</option><option value="gesehen">Zuletzt gesehen</option><option value="ort">Ort A–Z</option></select></div><div class="jobs" id="jobs"><div class="empty">Stellenangebote werden geladen …</div></div></div>
 <aside class="side"><div class="panel"><div class="panel-head"><h3>Statusübersicht</h3></div><div class="status-list" id="status-list"></div></div><div class="panel"><div class="panel-head"><h3>Stellensuche</h3><button class="btn primary" id="run-search">Suche starten</button></div><div class="runbox" id="search-feedback">Starte einen manuellen Suchlauf über alle unterstützten, aktivierten Quellen.</div><div class="divider" style="height:1px;background:var(--line);margin:14px 0"></div><h3>Letzter Suchlauf</h3><div class="runbox" id="last-run">Noch keine Suchläufe erfasst.</div><div class="runbox" id="schedule-info"></div></div><div class="panel"><div class="panel-head"><h3>Einrichtung</h3><button class="btn" data-goto="einrichtung">Öffnen</button></div><p class="muted" style="margin:8px 0 0">Suchquellen, Suchprofil, Bewertungsregeln und Datenübernahme.</p></div></aside></section>
 <section class="pipeline" id="view-bewerbungen" role="tabpanel" aria-labelledby="tab-bewerbungen" hidden><div class="panel pipe-col"><h3>Gemerkt <span class="muted" id="pipe-n-gemerkt">0</span></h3><div id="pipe-gemerkt"></div></div><div class="panel pipe-col"><h3>Beworben <span class="muted" id="pipe-n-beworben">0</span></h3><div id="pipe-beworben"></div></div><div class="panel pipe-col"><h3>Absage <span class="muted" id="pipe-n-absage">0</span></h3><div id="pipe-absage"></div></div></section>
-<section class="setup" id="view-einrichtung" role="tabpanel" aria-labelledby="tab-einrichtung" hidden><div class="panel"><div class="panel-head"><h3>Suchprofil</h3><button class="btn primary" id="edit-profile">Bearbeiten</button></div><div class="runbox" id="profile-summary">Profil wird geladen …</div></div><div class="panel"><div class="panel-head"><h3>Suchquellen</h3><button class="btn" id="add-ba-source">Arbeitsagentur hinzufügen</button><button class="btn" id="add-karriere-source">Karriere.NRW hinzufügen</button><button class="btn" id="add-bund-source">service.bund.de hinzufügen</button><button class="btn primary" id="add-source">+ Eigene Quelle</button></div><div class="status-list" id="sources"><div class="muted">Quellen werden geladen …</div></div></div><div class="panel"><div class="panel-head"><h3>Bewertungsregeln</h3><button class="btn primary" id="add-rule">+ Regel</button></div><div class="status-list" id="rules"><div class="muted">Regeln werden geladen …</div></div><p class="muted" style="margin:12px 0 0">Regeln wirken beim nächsten Suchlauf auf den Match-Score.</p></div><div class="panel"><div class="panel-head"><h3>Datenübernahme</h3></div><p class="muted" style="margin:10px 0">Export des bisherigen Jobradars einlesen. Zuerst läuft ein Probelauf; übernommen wird erst nach Bestätigung.</p><input type="file" id="import-file" accept="application/json,.json" style="width:100%" aria-label="JSON-Datei zum Import"><label for="import-text" style="display:block;color:var(--muted);font-size:12px;margin-top:10px">Oder den kopierten Export hier einfügen</label><textarea id="import-text" spellcheck="false" placeholder="{ &quot;_export&quot;: … }" style="width:100%;min-height:70px;margin-top:6px"></textarea><label style="display:flex;align-items:center;gap:9px;margin:10px 0;color:var(--muted);font-size:12px"><input id="import-overwrite" type="checkbox" style="min-width:auto"> Vorhandenes Suchprofil ersetzen</label><div class="actions"><button class="btn" id="import-check">Probelauf</button><button class="btn primary" id="import-apply" disabled>Übernehmen</button></div><div class="runbox" id="import-result" aria-live="polite"></div></div><div class="panel"><h3>Hinweis</h3><p class="muted">Arbeitsagentur, Karriere.NRW und service.bund.de lassen sich direkt über „… hinzufügen“ einrichten. Deine Suchbegriffe werden aus dem Suchprofil übernommen; alternativ kannst du eigene Begriffe in der Quellenverwaltung hinterlegen. Eine eigene Quelle („+ Eigene Quelle“) ist eine Merkliste mit Link; Jobradar fragt sie nicht ab. Uhrzeit des täglichen Suchlaufs und Benachrichtigung stellst du in der Konfiguration der App in Home Assistant ein.</p></div></section></main>
+<section class="setup" id="view-einrichtung" role="tabpanel" aria-labelledby="tab-einrichtung" hidden><div class="panel"><div class="panel-head"><h3>Suchprofil</h3><button class="btn primary" id="edit-profile">Bearbeiten</button></div><div class="runbox" id="profile-summary">Profil wird geladen …</div></div><div class="panel"><div class="panel-head"><h3>Suchquellen</h3><button class="btn" id="add-ba-source">Arbeitsagentur hinzufügen</button><button class="btn" id="add-karriere-source">Karriere.NRW hinzufügen</button><button class="btn" id="add-bund-source">service.bund.de hinzufügen</button><button class="btn primary" id="add-source">+ Eigene Quelle</button></div><div class="status-list" id="sources"><div class="muted">Quellen werden geladen …</div></div></div><div class="panel"><div class="panel-head"><h3>Bewertungsregeln</h3><button class="btn primary" id="add-rule">+ Regel</button></div><div class="status-list" id="rules"><div class="muted">Regeln werden geladen …</div></div><p class="muted" style="margin:12px 0 0">Regeln wirken beim nächsten Suchlauf auf den Match-Score.</p></div><div class="panel"><div class="panel-head"><h3>Datenübernahme</h3></div><p class="muted" style="margin:10px 0">Export des bisherigen Jobradars einlesen. Zuerst läuft ein Probelauf; übernommen wird erst nach Bestätigung.</p><input type="file" id="import-file" accept="application/json,.json" style="width:100%" aria-label="JSON-Datei zum Import"><label for="import-text" style="display:block;color:var(--muted);font-size:12px;margin-top:10px">Oder den kopierten Export hier einfügen</label><textarea id="import-text" spellcheck="false" placeholder="{ &quot;_export&quot;: … }" style="width:100%;min-height:70px;margin-top:6px"></textarea><label style="display:flex;align-items:center;gap:9px;margin:10px 0;color:var(--muted);font-size:12px"><input id="import-overwrite" type="checkbox" style="min-width:auto"> Vorhandenes Suchprofil ersetzen</label><div class="actions"><button class="btn" id="import-check">Probelauf</button><button class="btn primary" id="import-apply" disabled>Übernehmen</button></div><div class="runbox" id="import-result" aria-live="polite"></div></div><div class="panel" id="app-panel" hidden><div class="panel-head"><h3>Handy-App</h3><button class="btn primary" id="pair-open">Handy koppeln</button></div><div class="status-list" id="devices"><div class="muted">Geräte werden geladen …</div></div><p class="muted" style="margin:12px 0 0">Die Android-App zeigt Stellen und Bewerbungen und startet Suchläufe. Jedes Handy bekommt beim Koppeln ein eigenes Token, das sich hier wieder entziehen lässt.</p></div><div class="panel"><h3>Hinweis</h3><p class="muted">Arbeitsagentur, Karriere.NRW und service.bund.de lassen sich direkt über „… hinzufügen“ einrichten. Deine Suchbegriffe werden aus dem Suchprofil übernommen; alternativ kannst du eigene Begriffe in der Quellenverwaltung hinterlegen. Eine eigene Quelle („+ Eigene Quelle“) ist eine Merkliste mit Link; Jobradar fragt sie nicht ab. Uhrzeit des täglichen Suchlaufs und Benachrichtigung stellst du in der Konfiguration der App in Home Assistant ein.</p></div></section></main>
 <div class="detail" id="detail"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="detail-title"><div class="dialog-head"><div><h3 id="detail-title"></h3><div class="company" id="detail-company"></div></div><button class="btn" id="close" aria-label="Schließen">✕</button></div><div class="meta" id="detail-meta"></div><section class="score-breakdown" id="score-breakdown" aria-live="polite"><strong>So setzt sich der Match-Score zusammen</strong><div id="score-breakdown-items" class="score-breakdown-items"></div></section><section class="score-breakdown" id="imported-info" hidden><strong>Bisherige Einschätzung</strong><div id="imported-items" class="score-breakdown-items"></div></section><ul class="history" id="detail-history" aria-label="Verlauf"></ul><label for="detail-status">Status</label><select id="detail-status"><option value="neu">Neu</option><option value="gemerkt">Gemerkt</option><option value="beworben">Beworben</option><option value="absage">Absage</option><option value="verworfen">Verworfen</option></select><label for="detail-notes">Notizen</label><textarea id="detail-notes" placeholder="Deine Notizen zur Stelle …"></textarea><div class="actions"><a id="source-link" target="_blank" rel="noopener">Originalanzeige öffnen ↗</a><button class="btn primary" id="save">Änderungen speichern</button></div></div></div>
+<div class="detail" id="pair-detail"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pair-heading"><div class="dialog-head"><div><h3 id="pair-heading">Handy koppeln</h3><div class="muted">QR-Code in der Jobradar-App scannen</div></div><button class="btn" id="pair-close" aria-label="Schließen">✕</button></div><label for="pair-url" style="margin-top:14px">Adresse, unter der das Handy Jobradar erreicht</label><input id="pair-url" type="url" maxlength="300" style="width:100%;margin:7px 0 6px"><p class="muted" style="margin:0 0 12px">Für unterwegs die Adresse eintragen, die auch über dein VPN gilt, zum Beispiel den Tailscale-Namen des Servers.</p><div class="actions" style="justify-content:flex-start"><button class="btn primary" id="pair-create">Code erzeugen</button><span class="muted" id="pair-status" aria-live="polite"></span></div><div id="pair-result" hidden><div id="pair-qr" style="background:#fff;border-radius:12px;padding:12px;margin:14px auto;max-width:300px"></div><label for="pair-code">Ohne Kamera: Code kopieren und in der App einfügen</label><textarea id="pair-code" readonly spellcheck="false" style="width:100%;min-height:80px;margin:7px 0 0;font-size:12px"></textarea></div></div></div>
 <div class="detail" id="source-detail"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="source-heading"><div class="dialog-head"><div><h3 id="source-heading">Suchquelle</h3><div class="muted">Quelle und Suchbegriffe verwalten</div></div><button class="btn" id="source-close" aria-label="Schließen">✕</button></div><form id="source-form"><p class="muted" id="source-hint" style="margin:14px 0;padding:10px 12px;border:1px solid #6b4a1e;border-radius:10px;color:#ffc46b;font-size:13px" hidden>Eigene Quellen fragt Jobradar nicht selbst ab. Sie sind eine Merkliste mit Link, damit du die Seite von hier aus öffnen kannst. Automatisch durchsucht werden Arbeitsagentur, Karriere.NRW und service.bund.de.</p><label for="source-name">Name</label><input id="source-name" required maxlength="200" style="width:100%;margin:7px 0 14px"><label for="source-id">Technische ID (optional – sonst aus dem Namen gebildet)</label><input id="source-id" maxlength="100" placeholder="z. B. arbeitsagentur" style="width:100%;margin:7px 0 14px"><label for="source-type">Quellentyp</label><select id="source-type" style="width:100%;margin:7px 0 14px"><option value="web">Webseite</option><option value="api">API</option><option value="email">E-Mail</option><option value="manual">Manuell</option></select><label for="source-url">Basis-URL</label><input id="source-url" type="url" maxlength="2000" placeholder="https://…" style="width:100%;margin:7px 0 14px"><label for="source-queries">Suchbegriffe (eine Zeile pro Begriff)</label><textarea id="source-queries" placeholder="Systemadministrator&#10;IT-Infrastruktur" style="width:100%;margin:7px 0 14px"></textarea><label style="display:flex;align-items:center;gap:9px;margin:0 0 18px"><input id="source-enabled" type="checkbox" checked style="min-width:auto"> Quelle aktiv</label><div class="actions"><button type="button" class="btn" id="source-delete" style="display:none">Löschen</button><button type="submit" class="btn primary">Quelle speichern</button></div></form></div></div>
 <div class="detail" id="rule-detail"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="rule-heading"><div class="dialog-head"><div><h3 id="rule-heading">Bewertungsregel</h3><div class="muted">Begriffe und Gewichtung festlegen</div></div><button class="btn" id="rule-close" aria-label="Schließen">✕</button></div><form id="rule-form"><label for="r-name">Name</label><input id="r-name" required maxlength="200" style="width:100%;margin:7px 0 14px"><label for="r-id">Technische ID (optional – sonst aus dem Namen gebildet)</label><input id="r-id" maxlength="100" placeholder="z. B. linux-erfahrung" style="width:100%;margin:7px 0 14px"><label for="r-category">Regeltyp</label><select id="r-category" style="width:100%;margin:7px 0 14px"><option value="positive">Positiv – Treffer aufwerten</option><option value="negative">Negativ – Treffer abwerten</option><option value="exclude">Ausschluss – Treffer aussortieren</option></select><label for="r-terms">Suchbegriffe (eine Zeile pro Begriff)</label><textarea id="r-terms" style="width:100%;margin:7px 0 14px"></textarea><label for="r-weight">Gewichtung (-100 bis +100)</label><input id="r-weight" type="number" min="-100" max="100" value="10" style="width:100%;margin:7px 0 14px"><label for="r-description">Beschreibung (optional)</label><textarea id="r-description" style="width:100%;margin:7px 0 14px;min-height:65px"></textarea><label style="display:flex;align-items:center;gap:9px;margin:0 0 14px"><input id="r-title" type="checkbox" style="min-width:auto"> Nur im Titel suchen</label><label style="display:flex;align-items:center;gap:9px;margin:0 0 18px"><input id="r-enabled" type="checkbox" checked style="min-width:auto"> Regel aktiv</label><div class="actions"><button type="button" class="btn" id="rule-delete" style="display:none">Löschen</button><button type="submit" class="btn primary">Regel speichern</button></div></form></div></div><div class="detail" id="profile-detail"><div class="dialog" role="dialog" aria-modal="true" aria-label="Suchprofil"><div class="dialog-head"><div><h3>Suchprofil</h3><div class="muted">Deine Kriterien für passende Stellen</div></div><button class="btn" id="profile-close" aria-label="Schließen">✕</button></div><form id="profile-form"><label for="p-location">Suchregion</label><input id="p-location" placeholder="z. B. Krefeld" style="width:100%;margin:7px 0 14px"><label for="p-radius">Umkreis in Kilometern</label><input id="p-radius" type="number" min="0" max="1000" value="50" style="width:100%;margin:7px 0 14px"><label style="display:flex;align-items:center;gap:9px;margin:0 0 14px"><input id="p-remote" type="checkbox" style="min-width:auto"> Bundesweite Remote-Stellen berücksichtigen</label><label for="p-roles">Gewünschte Positionen (eine pro Zeile)</label><textarea id="p-roles" placeholder="Systemadministrator&#10;IT-Infrastruktur-Spezialist" style="width:100%;margin:7px 0 14px"></textarea><label for="p-skills">Kenntnisse (eine pro Zeile)</label><textarea id="p-skills" placeholder="Windows Server&#10;VMware vSphere&#10;Linux" style="width:100%;margin:7px 0 14px"></textarea><label for="p-salary">Gehaltsziel brutto/Jahr in Euro</label><input id="p-salary" type="number" min="0" step="1000" placeholder="70000" style="width:100%;margin:7px 0 14px"><label for="p-public">Mindestanforderung öffentlicher Dienst</label><input id="p-public" placeholder="z. B. TVöD EG 11 / TV-L EG 11" style="width:100%;margin:7px 0 14px"><label for="p-exclusions">Ausschlussunternehmen (eine pro Zeile)</label><textarea id="p-exclusions" placeholder="Unternehmen, die nicht angezeigt werden sollen" style="width:100%;margin:7px 0 14px"></textarea><div class="actions"><button type="submit" class="btn primary">Profil speichern</button></div></form></div></div>
 <div id="toast" role="status" aria-live="polite"></div>
+<script src="qrcode.js"></script>
 <script>
 const $=id=>document.getElementById(id);let selected=null,jobs=[];const names={neu:"Neu",gemerkt:"Gemerkt",beworben:"Beworben",absage:"Absage",verworfen:"Verworfen"};
 let toastTimer;function notify(text,bad,action){const t=$("toast");t.textContent=text;t.classList.toggle("bad",!!bad);t.classList.toggle("act",!!action);if(action){const b=document.createElement("button");b.className="btn";b.textContent=action.label;b.onclick=()=>{t.classList.remove("show");action.fn()};t.append(" ",b)}t.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove("show"),action?8000:Math.min(9000,Math.max(3500,String(text).length*55)))}
@@ -308,7 +342,12 @@ async function refresh(){try{const pair=await Promise.all([api("api/overview"),l
 async function openJob(id){try{selected=await api("api/jobs/"+encodeURIComponent(id));$("detail-title").textContent=selected.title;$("detail-company").textContent=selected.company||"Unternehmen unbekannt";$("detail-meta").textContent=[selected.location,selected.source,selected.score!=null?selected.score+" Match-Punkte":null].filter(Boolean).join(" · ");const factors=selected.score_breakdown||[];$("score-breakdown-items").innerHTML=factors.length?factors.map(f=>'<div class="score-factor"><span>'+safe(f.label)+'</span><b>'+(Number(f.points)>0?"+":"")+Number(f.points)+' Pkt.</b><small>'+safe(f.detail)+'</small></div>').join(""):'<span class="muted">Keine Bewertungsdetails verfügbar.</span>';const imp=selected.imported;$("imported-info").hidden=!imp;if(imp){$("imported-items").innerHTML=[["Passt, weil",imp.why],["Aber",imp.concerns],["Gehalt",imp.salary],["Homeoffice",imp.homeoffice===true?"ja":imp.homeoffice===false?"nein":""],["Veröffentlicht",imp.published]].filter(x=>x[1]).map(x=>'<div class="score-factor"><span>'+safe(x[0])+'</span><small>'+safe(x[1])+'</small></div>').join("")||'<span class="muted">Keine weiteren Angaben.</span>'}const hist=selected.status_history||[];$("detail-history").innerHTML=hist.length?hist.map(h=>'<li><b>'+safe(names[h.status]||h.status)+'</b> · '+date(h.at)+'</li>').join(""):"";$("detail-history").hidden=!hist.length;$("detail-status").value=selected.status;$("detail-notes").value=selected.notes||"";$("source-link").href=selected.url||"#";$("source-link").style.visibility=selected.url?"visible":"hidden";$("detail").classList.add("open")}catch(e){notify(e.message,true)}}
 $("close").onclick=()=>$("detail").classList.remove("open");$("save").onclick=async()=>{if(!selected)return;const b=$("save");b.disabled=true;try{await api("api/jobs/"+encodeURIComponent(selected.id),{method:"PATCH",body:JSON.stringify({status:$("detail-status").value,notes:$("detail-notes").value})});$("detail").classList.remove("open");notify("Gespeichert");await refresh();if(view==="bewerbungen")loadPipeline()}catch(e){notify("Speichern fehlgeschlagen: "+e.message,true)}finally{b.disabled=false}};
 // Fenster: Escape und Klick daneben schließen; Fokus wandert ins Fenster und danach zurück.
-let lastFocus=null;const dialogs=["detail","source-detail","rule-detail","profile-detail"];
+// Handy-App: Kopplungscode als QR-Code und Liste der gekoppelten Geräte.
+let pairTimer;async function loadDevices(){try{const meta=await api("api/meta");$("app-panel").hidden=!meta.pairing;if(!meta.pairing)return;const d=await api("api/devices");$("devices").innerHTML=d.items.length?d.items.map(x=>'<div class="status-row" style="align-items:center;gap:8px"><span><b style="color:var(--text)">'+safe(x.name)+'</b><small style="display:block;color:var(--muted)">Gekoppelt am '+date(x.created_at)+(x.last_seen_at?" · zuletzt aktiv "+date(x.last_seen_at):"")+'</small></span><button class="btn" data-device="'+safe(x.id)+'" data-name="'+safe(x.name)+'" style="padding:5px 8px">Entfernen</button></div>').join(""):'<div class="muted">Noch kein Handy gekoppelt.</div>';document.querySelectorAll("[data-device]").forEach(b=>b.onclick=()=>removeDevice(b.dataset.device,b.dataset.name))}catch(e){$("devices").textContent="Geräte konnten nicht geladen werden: "+e.message}}
+async function removeDevice(id,name){try{await api("api/devices/"+encodeURIComponent(id),{method:"DELETE"});await loadDevices();notify("„"+name+"“ entfernt. Das Handy muss neu gekoppelt werden.")}catch(e){notify("Entfernen fehlgeschlagen: "+e.message,true)}}
+async function createPairing(){const status=$("pair-status");clearTimeout(pairTimer);$("pair-result").hidden=true;status.textContent="";try{const p=await api("api/pairing",{method:"POST",body:JSON.stringify({server_url:$("pair-url").value.trim()})});const text=JSON.stringify({type:p.type,version:p.version,server_url:p.server_url,pairing_secret:p.pairing_secret});const qr=qrcode(0,"M");qr.addData(text);qr.make();$("pair-qr").innerHTML=qr.createSvgTag({cellSize:4,margin:2,scalable:true});$("pair-code").value=text;$("pair-url").value=p.server_url;$("pair-result").hidden=false;status.textContent="Gilt zehn Minuten und nur einmal.";try{localStorage.setItem("jobradar.pairUrl",p.server_url)}catch{}pairTimer=setTimeout(()=>{$("pair-result").hidden=true;status.textContent="Der Code ist abgelaufen."},(p.expires_in||600)*1000)}catch(e){status.textContent=e.message}}
+$("pair-open").onclick=()=>{let url=location.origin;try{url=localStorage.getItem("jobradar.pairUrl")||url}catch{}$("pair-url").value=url;$("pair-result").hidden=true;$("pair-status").textContent="";$("pair-detail").classList.add("open")};$("pair-close").onclick=()=>$("pair-detail").classList.remove("open");$("pair-create").onclick=createPairing;new MutationObserver(()=>{if(!$("pair-detail").classList.contains("open")){clearTimeout(pairTimer);$("pair-qr").innerHTML="";$("pair-code").value="";loadDevices()}}).observe($("pair-detail"),{attributes:true,attributeFilter:["class"]});
+let lastFocus=null;const dialogs=["detail","source-detail","rule-detail","profile-detail","pair-detail"];
 new MutationObserver(list=>list.forEach(m=>{const el=m.target;if(el.classList.contains("open")){if(!el.dataset.shown){el.dataset.shown="1";lastFocus=document.activeElement;setTimeout(()=>{const f=el.querySelector(".dialog form input:not([disabled]),.dialog form select,.dialog form textarea")||el.querySelector("select,textarea,button");if(f)f.focus()},20)}}else if(el.dataset.shown){delete el.dataset.shown;if(lastFocus&&lastFocus.focus&&document.contains(lastFocus))lastFocus.focus()}})).observe(document.body,{subtree:true,attributes:true,attributeFilter:["class"]});
 dialogs.forEach(id=>$(id).addEventListener("click",e=>{if(e.target===$(id))$(id).classList.remove("open")}));
 document.addEventListener("keydown",e=>{const open=dialogs.map($).filter(d=>d.classList.contains("open")).pop();if(!open)return;if(e.key==="Escape"){open.classList.remove("open");return}if(e.key!=="Tab")return;const f=[...open.querySelectorAll("a[href],button,input,select,textarea")].filter(x=>!x.disabled&&x.offsetParent!==null);if(!f.length)return;const first=f[0],last=f[f.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}else if(!e.shiftKey&&(document.activeElement===last||!open.contains(document.activeElement))){e.preventDefault();first.focus()}});["search","status","minimum"].forEach(id=>$(id).addEventListener(id==="search"?"input":"change",render));$("sort").addEventListener("change",()=>{try{localStorage.setItem("jobradar.sort",$("sort").value)}catch{}refresh()});try{const so=localStorage.getItem("jobradar.sort");if(so&&[...$("sort").options].some(o=>o.value===so))$("sort").value=so}catch{}
@@ -319,7 +358,7 @@ document.querySelectorAll(".views [data-view]").forEach(b=>{b.onclick=()=>show(b
 document.querySelectorAll("[data-goto]").forEach(b=>b.onclick=()=>{show(b.dataset.goto);window.scrollTo(0,0)});
 window.addEventListener("hashchange",()=>show(location.hash.slice(1)));
 show(location.hash.slice(1));
-refresh();loadSources();loadProfile();loadRules();loadSchedule();
+refresh();loadSources();loadProfile();loadRules();loadSchedule();loadDevices();
 </script></body></html>"""
 
 
@@ -330,8 +369,108 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/meta")
-def metadata() -> dict[str, str]:
-    return {"name": "Jobradar", "version": app.version, "mode": "standalone"}
+def metadata() -> dict[str, Any]:
+    return {
+        "name": "Jobradar",
+        "version": app.version,
+        "mode": "standalone",
+        # Die Handy-App erreicht nur den eigenständigen Dienst, nicht Home-Assistant-Ingress.
+        "pairing": not os.environ.get("SUPERVISOR_TOKEN"),
+    }
+
+
+@app.get("/qrcode.js", include_in_schema=False)
+def qrcode_script() -> FileResponse:
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "static", "qrcode.js"),
+        media_type="text/javascript",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+# ---------- Handy-App ----------
+class PairingCreate(BaseModel):
+    server_url: str = Field(min_length=1, max_length=300)
+
+
+class PairRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    pairing_secret: str = Field(min_length=1, max_length=200)
+    device_name: str = Field(default="Handy", max_length=80)
+
+
+def _web_session_only(request: Request) -> None:
+    """Geräte verwalten darf nur die Oberfläche, kein gekoppeltes Handy."""
+    if getattr(request.state, "device_id", None):
+        raise HTTPException(status_code=403, detail="Geräte lassen sich nur in der Weboberfläche verwalten.")
+    if os.environ.get("SUPERVISOR_TOKEN"):
+        raise HTTPException(
+            status_code=409,
+            detail="Die Handy-App braucht den eigenständigen Jobradar (Docker), nicht die Home-Assistant-App.",
+        )
+
+
+@app.post("/api/pairing", status_code=201)
+def create_pairing(payload: PairingCreate, request: Request) -> dict[str, Any]:
+    """Neuer einmaliger Kopplungscode für die Handy-App; ein früherer wird ungültig."""
+    _web_session_only(request)
+    try:
+        server_url = normalize_server_url(payload.server_url)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    return {
+        "type": PAYLOAD_TYPE,
+        "version": PAYLOAD_VERSION,
+        "server_url": server_url,
+        "pairing_secret": new_pairing_secret(),
+        "expires_in": 600,
+    }
+
+
+@app.post("/api/pair", status_code=201)
+def pair_device(payload: PairRequest, request: Request) -> dict[str, Any]:
+    """Tauscht den Kopplungscode gegen ein Geräte-Token."""
+    if not redeem_pairing_secret(payload.pairing_secret):
+        recent = getattr(request.state, "login_recent", None)
+        if recent is not None:
+            peer = request.client.host if request.client else ""
+            _note_login_failure(peer, recent, time.monotonic())
+        raise HTTPException(
+            status_code=403,
+            detail="Der Kopplungscode ist abgelaufen oder schon benutzt. Erzeuge in Jobradar einen neuen.",
+        )
+    with connect() as db:
+        device = create_device(db, payload.device_name or "Handy", now_iso())
+    return {**device, "name": payload.device_name or "Handy", "version": app.version}
+
+
+@app.get("/api/devices")
+def list_devices(request: Request) -> dict[str, Any]:
+    _web_session_only(request)
+    with connect() as db:
+        rows = db.execute(
+            "SELECT id, name, created_at, last_seen_at FROM devices ORDER BY created_at DESC"
+        ).fetchall()
+    return {"items": [dict(row) for row in rows]}
+
+
+@app.delete("/api/devices/{device_id}", status_code=204)
+def delete_device(device_id: str, request: Request) -> None:
+    _web_session_only(request)
+    with connect() as db:
+        cursor = db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Gerät nicht gefunden")
+
+
+@app.delete("/api/session", status_code=204)
+def end_session(request: Request) -> None:
+    """Die Handy-App meldet sich ab: Ihr Token gilt danach nicht mehr."""
+    device_id = getattr(request.state, "device_id", None)
+    if not device_id:
+        raise HTTPException(status_code=400, detail="Nur für gekoppelte Handys.")
+    with connect() as db:
+        db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
 
 
 @app.get("/api/schedule")
