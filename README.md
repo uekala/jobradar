@@ -13,6 +13,7 @@ Dieses Repository bündelt die bisherigen Jobradar-Bestandteile und hält die be
 
 - **Home-Assistant-Integration** unter `custom_components/jobradar/` (bisheriges HACS-/Custom-Component-Projekt).
 - **Eigenständiger Jobradar-Dienst** unter `jobradar/` (FastAPI, SQLite und Home-Assistant-Add-on).
+- **Handy-App** unter `mobile/app/` (Flutter, Android): Stellen, Bewerbungen, Suchlauf und Einrichtung für unterwegs, gekoppelt per QR-Code mit dem eigenständigen Dienst. Siehe [mobile/app](mobile/app/README.md).
 - **Dokumentation** unter `docs/`.
 
 ## Zielarchitektur und Grenzen
@@ -27,6 +28,7 @@ Die Bewertungslogik der alten Integration und des neuen Dienstes unterscheidet s
 - `jobradar/app/`: FastAPI-Anwendung und SQLite-Persistenz.
 - `jobradar/tests/`: Tests des eigenständigen Dienstes.
 - `tests/`: Tests der Home-Assistant-Integration.
+- `mobile/app/`: Handy-App (Flutter) mit eigenen Tests.
 - `docs/`: Architektur- und Betriebsdokumentation.
 
 ## Ohne Home Assistant OS (Docker, z. B. Unraid)
