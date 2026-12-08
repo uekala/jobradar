@@ -6,6 +6,7 @@
 - Jedes Handy bekommt ein eigenes Token statt des Passworts der Oberfläche. Gespeichert wird nur dessen Hash; in der Liste der gekoppelten Geräte lässt es sich mit „Entfernen“ entziehen.
 - Neue Schnittstellen: `POST /api/pairing`, `POST /api/pair`, `GET /api/devices`, `DELETE /api/devices/{id}`, `DELETE /api/session`. `/api/meta` nennt mit `pairing`, ob die Kopplung angeboten wird.
 - Datenbankschema 5 (Tabelle `devices`); vor der Umstellung entsteht wie immer ein Backup.
+- Mit dieser Version ausgeliefert: helles Farbschema, wenn das Gerät hell eingestellt ist, und Rückfragen im eigenen Fenster statt im Browserdialog.
 
 ## 0.8.5
 
