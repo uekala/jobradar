@@ -1,0 +1,25 @@
+name: jobradar_mobile
+description: Begleit-App für einen eigenen Jobradar-Server.
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.11.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.8.0
+  flutter_localizations:
+    sdk: flutter
+  flutter_secure_storage: ^11.2.0
+  mobile_scanner: ^7.5.0
+  url_launcher: ^6.3.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
