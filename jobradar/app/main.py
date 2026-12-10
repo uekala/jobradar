@@ -152,7 +152,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.9.0",
+    version="0.9.1",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -505,7 +505,7 @@ def create_job(payload: JobCreate) -> dict[str, Any]:
     return dict(row)
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id:path}")
 def get_job(job_id: str) -> dict[str, Any]:
     with connect() as db:
         row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -621,7 +621,7 @@ def list_imports() -> dict[str, Any]:
     return {"items": items, "archived_documents": archived}
 
 
-@app.patch("/api/jobs/{job_id}")
+@app.patch("/api/jobs/{job_id:path}")
 def update_job(job_id: str, payload: JobPatch) -> dict[str, Any]:
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
@@ -709,7 +709,7 @@ def list_rules() -> dict[str, list[dict[str, Any]]]:
     return {"items": [{"id": row["id"], "data": json.loads(row["data_json"]), "updated_at": row["updated_at"]} for row in rows]}
 
 
-@app.put("/api/rules/{rule_id}")
+@app.put("/api/rules/{rule_id:path}")
 def save_rule(rule_id: str, payload: RuleUpdate) -> dict[str, Any]:
     if not rule_id.strip() or len(rule_id) > 100:
         raise HTTPException(status_code=400, detail="Ungültige Regel-ID")
@@ -852,7 +852,7 @@ def _upsert_source(db: Any, source_id: str, payload: SourceUpdate, updated: str)
     )
 
 
-@app.put("/api/sources/{source_id}")
+@app.put("/api/sources/{source_id:path}")
 def save_source(source_id: str, payload: SourceUpdate) -> dict[str, Any]:
     if not source_id.strip() or len(source_id) > 100:
         raise HTTPException(status_code=400, detail="Ungültige Quellen-ID")
@@ -866,7 +866,7 @@ def save_source(source_id: str, payload: SourceUpdate) -> dict[str, Any]:
     }
 
 
-@app.delete("/api/rules/{rule_id}", status_code=204)
+@app.delete("/api/rules/{rule_id:path}", status_code=204)
 def delete_rule(rule_id: str) -> None:
     with connect() as db:
         cursor = db.execute("DELETE FROM search_rules WHERE id = ?", (rule_id,))
@@ -874,7 +874,7 @@ def delete_rule(rule_id: str) -> None:
             raise HTTPException(status_code=404, detail="Regel nicht gefunden")
 
 
-@app.delete("/api/sources/{source_id}", status_code=204)
+@app.delete("/api/sources/{source_id:path}", status_code=204)
 def delete_source(source_id: str) -> None:
     with connect() as db:
         cursor = db.execute("DELETE FROM job_sources WHERE id = ?", (source_id,))
