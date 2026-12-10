@@ -1,5 +1,9 @@
 # Änderungen der Jobradar-App
 
+## 0.9.1
+
+- Behoben: Stellen, deren ID einen Schrägstrich enthält (manche Referenznummern der Arbeitsagentur, z. B. `13319-905225/1_7948CS-S`), ließen sich nicht öffnen, merken oder verwerfen. Die Handy-App meldete „Not Found“. Die Schnittstellen für Stellen, Regeln und Quellen nehmen die ID jetzt auch mit Schrägstrich an.
+
 ## 0.9.0
 
 - **Handy-App koppeln.** Im eigenständigen Betrieb (Docker) gibt es unter Einrichtung die Karte „Handy-App“: „Handy koppeln“ zeigt einen QR-Code, den die Android-App scannt. Der Code gilt zehn Minuten und nur einmal.
