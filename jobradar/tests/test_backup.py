@@ -1,8 +1,8 @@
 import os
 import sqlite3
 import stat
-from pathlib import Path
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from app import backup
@@ -38,7 +38,7 @@ def test_backup_is_consistent_verified_and_private(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     info = backup.verify_backup(path)
     assert info["rows"]["jobs"] == 3
-    assert info["schema_version"] == "4"
+    assert info["schema_version"] == "5"
     assert not list(path.parent.glob("*.partial"))
 
 
@@ -67,7 +67,7 @@ def test_restore_goes_into_new_file_and_matches(tmp_path):
     with sqlite3.connect(restored) as db:
         titles = [row[0] for row in db.execute("SELECT title FROM jobs ORDER BY id")]
     assert titles == [f"Stelle {i}" for i in range(5)]
-    # The live database was not touched by the restore.
+    # Die laufende Datenbank wurde von der Wiederherstellung nicht berührt.
     with sqlite3.connect(db_file) as db:
         assert db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
 

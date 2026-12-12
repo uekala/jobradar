@@ -1,4 +1,4 @@
-FROM python:3.12.16-slim-trixie@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+FROM python:3.14-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 
 WORKDIR /app
 
@@ -16,8 +16,14 @@ ENV JOBRADAR_DB_PATH=/data/jobradar.db
 
 EXPOSE 8099
 
-# Exec form: uvicorn runs as PID 1 and receives SIGTERM directly when Home
-# Assistant stops the app (e.g. for a cold backup). Open requests get at most
-# 5 seconds, which stays below the Supervisor's default stop timeout of
-# 10 seconds, so the app always shuts down cleanly instead of being killed.
+# Container-Prüfung: /api/health antwortet ohne Anmeldung. Docker (auch Unraid) zeigt den Container damit als
+# „healthy“ oder „unhealthy“, statt nur „läuft“. Python ist ohnehin im Image, curl wird nicht gebraucht.
+HEALTHCHECK --interval=60s --timeout=6s --start-period=30s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/api/health', timeout=4).read()"]
+
+# Exec-Form: uvicorn läuft als PID 1 und bekommt SIGTERM direkt, wenn Home
+# Assistant die App stoppt (z. B. für ein Cold-Backup). Offene Anfragen haben
+# höchstens 5 Sekunden Zeit; das bleibt unter dem Standard-Stopp-Timeout des
+# Supervisors von 10 Sekunden, die App endet also immer sauber, statt
+# abgewürgt zu werden.
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8099", "--timeout-graceful-shutdown", "5"]
