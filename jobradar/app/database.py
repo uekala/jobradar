@@ -1,13 +1,12 @@
-"""SQLite persistence for the standalone Jobradar service."""
+"""SQLite-Speicher für den eigenständigen Jobradar-Dienst."""
 from __future__ import annotations
 
 import os
 import sqlite3
 from pathlib import Path
 
-
 DEFAULT_DB_PATH = "/data/jobradar.db"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def database_path() -> str:
@@ -24,7 +23,7 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
 
 
 def _existing_schema(path: str) -> tuple[int, set[str]] | None:
-    """Schema version and jobs columns of an existing database, None if there is none."""
+    """Schemaversion und Spalten von jobs einer vorhandenen Datenbank, None, wenn es keine gibt."""
     file = Path(path)
     if not file.is_file() or file.stat().st_size == 0:
         return None
@@ -49,17 +48,17 @@ def _existing_schema(path: str) -> tuple[int, set[str]] | None:
 
 
 def initialize_database(db_path: str | None = None) -> None:
-    """Create the initial schema. Safe to call on every application start.
+    """Legt das Anfangsschema an. Kann bei jedem Start der Anwendung aufgerufen werden.
 
-    Before an existing database is migrated, a verified backup is written to
-    the backups folder. If that backup fails, the migration does not run.
+    Bevor eine vorhandene Datenbank migriert wird, wird ein geprüftes Backup in
+    den Backup-Ordner geschrieben. Scheitert dieses Backup, läuft die Migration nicht.
     """
     path = db_path or database_path()
     existing = _existing_schema(path)
     if existing is not None:
         version, columns = existing
         if version < SCHEMA_VERSION or (columns and "base_score" not in columns):
-            from .backup import create_backup  # local import: backup imports this module
+            from .backup import create_backup  # lokaler Import: backup importiert dieses Modul
 
             create_backup(path, reason=f"pre-migration-v{version}-to-v{SCHEMA_VERSION}")
     with connect(path) as db:
@@ -153,8 +152,25 @@ def initialize_database(db_path: str | None = None) -> None:
                 imported_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS job_status_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                previous TEXT,
+                at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_job_status_events_job ON job_status_events(job_id, at);
+
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT
+            );
+
             INSERT INTO schema_meta(key, value)
-            VALUES ('schema_version', '4')
+            VALUES ('schema_version', '5')
             ON CONFLICT(key) DO UPDATE SET value = excluded.value;
             """
         )
@@ -167,6 +183,7 @@ def initialize_database(db_path: str | None = None) -> None:
             "imported_at": "TEXT",
             "import_source": "TEXT",
             "import_json": "TEXT",
+            "status_changed_at": "TEXT",
         })
         _add_missing_columns(db, "runs", {
             "sources": "TEXT",
@@ -180,7 +197,7 @@ def initialize_database(db_path: str | None = None) -> None:
 
 
 def _add_missing_columns(db: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
-    """Add nullable columns that older databases do not have yet."""
+    """Ergänzt Spalten (NULL erlaubt), die ältere Datenbanken noch nicht haben."""
     existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
     for name, column_type in columns.items():
         if name not in existing:
