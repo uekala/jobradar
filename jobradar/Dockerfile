@@ -3,7 +3,11 @@ FROM python:3.14-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN python -m pip install --no-cache-dir -r /app/requirements.txt
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends "zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1" \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir --upgrade "pip==26.3" \
+    && python -m pip install --no-cache-dir -r /app/requirements.txt
 
 COPY app/ /app/app/
 
