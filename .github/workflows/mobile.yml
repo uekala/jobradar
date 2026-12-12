@@ -1,0 +1,226 @@
+name: Mobile Flutter
+
+concurrency:
+  group: mobile-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - main
+    # Ein Tag wie mobile-v1.0.0 baut die signierte APK und hängt sie an ein GitHub-Release.
+    tags:
+      - "mobile-v*"
+    paths:
+      - "mobile/**"
+      - ".github/workflows/mobile.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "mobile/**"
+      - ".github/workflows/mobile.yml"
+  workflow_dispatch:
+    inputs:
+      android_release:
+        description: "Signierte Android-Release-APK bauen (braucht die vier ANDROID_*-Secrets)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  flutter-tests:
+    name: Flutter analysis and tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile/app
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Flutter stable
+        uses: flutter-actions/setup-flutter@0e3ac53a5126c46be01612423cf26b5d59018adc # v5
+        with:
+          channel: stable
+          version: 3.50.1
+          cache: true
+          cache-sdk: true
+      - name: Java 21 für die Android-Werkzeuge von Flutter 3.50
+        run: |
+          test -n "$JAVA_HOME_21_X64"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          flutter config --jdk-dir "$JAVA_HOME_21_X64"
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze Flutter application
+        run: flutter analyze --fatal-infos
+
+      - name: Run tests
+        run: flutter test
+
+  android-debug:
+    name: Android debug build
+    runs-on: ubuntu-latest
+    needs: flutter-tests
+    defaults:
+      run:
+        working-directory: mobile/app
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Flutter stable
+        uses: flutter-actions/setup-flutter@0e3ac53a5126c46be01612423cf26b5d59018adc # v5
+        with:
+          channel: stable
+          version: 3.50.1
+          cache: true
+          cache-sdk: true
+      - name: Java 21 für die Android-Werkzeuge von Flutter 3.50
+        run: |
+          test -n "$JAVA_HOME_21_X64"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          flutter config --jdk-dir "$JAVA_HOME_21_X64"
+
+      - name: Generate Android project files
+        run: bash tool/bootstrap-platforms.sh
+
+      - name: Build Android APK
+        # Nur zum Testen: Debug-APKs tragen den zufälligen Debug-Schlüssel des Runners
+        # und lassen sich nicht über eine installierte Version installieren.
+        run: |
+          VERSION=$(sed -n 's/^version: *\([0-9.]*\).*/\1/p' pubspec.yaml)
+          flutter build apk --debug --target-platform android-arm64 --build-number=$((GITHUB_RUN_NUMBER + 1)) \
+            --dart-define=JOBRADAR_VERSION="$VERSION (Test)"
+
+      - name: Upload Android test APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jobradar-android-debug
+          path: mobile/app/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  android-release:
+    name: Android release build (signiert)
+    # Nur auf Anforderung oder bei einem Tag mobile-v*: Die Release-APK ist mit dem
+    # dauerhaften Upload-Schlüssel signiert und lässt sich deshalb über eine
+    # installierte Version installieren.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.android_release)
+      || startsWith(github.ref, 'refs/tags/mobile-v')
+    runs-on: ubuntu-latest
+    needs: flutter-tests
+    defaults:
+      run:
+        working-directory: mobile/app
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Flutter stable
+        uses: flutter-actions/setup-flutter@0e3ac53a5126c46be01612423cf26b5d59018adc # v5
+        with:
+          channel: stable
+          version: 3.50.1
+          cache: true
+          cache-sdk: true
+      - name: Java 21 für die Android-Werkzeuge von Flutter 3.50
+        run: |
+          test -n "$JAVA_HOME_21_X64"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          flutter config --jdk-dir "$JAVA_HOME_21_X64"
+
+      - name: Check that the tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/mobile-v')
+        run: |
+          VERSION=$(sed -n 's/^version: *\([0-9.]*\).*/\1/p' pubspec.yaml)
+          if [ "mobile-v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME passt nicht zur Version $VERSION in pubspec.yaml."
+            exit 1
+          fi
+
+      - name: Generate Android project files
+        run: bash tool/bootstrap-platforms.sh
+
+      - name: Configure persistent release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: python3 tool/configure-android-signing.py --required
+
+      - name: Build signed release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # versionCode muss bei jedem Update steigen; die Laufnummer dieses Workflows tut das.
+          BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 1))
+          echo "Build-Nummer: $BUILD_NUMBER"
+          # Nur 64-Bit-ARM: Das deckt alle aktuellen Android-Handys ab und hält die APK klein.
+          VERSION=$(sed -n 's/^version: *\([0-9.]*\).*/\1/p' pubspec.yaml)
+          flutter build apk --release --target-platform android-arm64 --build-number="$BUILD_NUMBER" \
+            --dart-define=JOBRADAR_VERSION="$VERSION"
+
+      - name: Verify release signature
+        env:
+          ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: bash tool/verify-apk-signature.sh build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Remove keystore from runner
+        if: always()
+        run: rm -f android/app/release-upload.jks
+
+      - name: Upload signed release APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jobradar-android-release
+          path: mobile/app/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-android-release:
+    name: GitHub-Release mit signierter APK
+    if: startsWith(github.ref, 'refs/tags/mobile-v')
+    runs-on: ubuntu-latest
+    needs: android-release
+    # Nur dieser Job darf Releases anlegen; er sieht die Signatur-Secrets nicht.
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download signed release APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jobradar-android-release
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#mobile-v}"
+          APK="dist/jobradar-$VERSION.apk"
+          mv dist/app-release.apk "$APK"
+          python3 tools/changelog_section.py mobile/app/CHANGELOG.md "$VERSION" > notes.md
+          # Wurde das Release schon im Browser angelegt, APK und Text ergänzen.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$APK" --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "Jobradar Mobile $VERSION" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "$APK" \
+              --title "Jobradar Mobile $VERSION" --notes-file notes.md
+          fi

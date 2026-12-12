@@ -1,19 +1,27 @@
-"""HTTP application entry point and API for the standalone Jobradar."""
+"""Einstiegspunkt der HTTP-Anwendung und API des eigenständigen Jobradar."""
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
 import json
 import logging
 import os
-from datetime import datetime, timezone
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
-from contextlib import asynccontextmanager
-from fastapi import Body, FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .automation import last_scheduled_date, load_options, search_loop
 from .backup import (
     BackupError,
     create_backup,
@@ -23,22 +31,33 @@ from .backup import (
     remove_stale_partials,
     verify_backup,
 )
-from .database import connect, database_is_ready, initialize_database
+from .database import connect, database_is_ready, database_path, initialize_database
 from .importer import imported_details, run_import
-from .sources.karriere_nrw import search_vacancies
+from .pairing import (
+    PAYLOAD_TYPE,
+    PAYLOAD_VERSION,
+    create_device,
+    device_for_token,
+    new_pairing_secret,
+    normalize_server_url,
+    redeem_pairing_secret,
+)
 from .scoring import evaluate_vacancy, evaluate_vacancy_detailed
+from .sources.arbeitsagentur import search_vacancies as search_arbeitsagentur
+from .sources.bund import search_vacancies as search_bund
+from .sources.karriere_nrw import search_vacancies
 
 JobStatus = Literal["neu", "gemerkt", "beworben", "absage", "verworfen"]
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 _LOGGER = logging.getLogger("jobradar")
 if not _LOGGER.handlers:
-    # uvicorn only configures its own loggers; without this, INFO messages
-    # such as "Backup angelegt" would never reach the add-on log.
+    # uvicorn richtet nur seine eigenen Logger ein; ohne das kämen INFO-Meldungen
+    # wie "Backup angelegt" nie im Add-on-Log an.
     _handler = logging.StreamHandler()
     _handler.setFormatter(logging.Formatter("%(levelname)s:     %(message)s"))
     _LOGGER.addHandler(_handler)
@@ -49,7 +68,7 @@ DEFAULT_BACKUP_CHECK_SECONDS = 3600.0
 
 
 def backup_check_interval() -> float:
-    """Seconds between checks whether the daily backup is due."""
+    """Sekunden zwischen den Prüfungen, ob das tägliche Backup fällig ist."""
     raw = os.environ.get("JOBRADAR_BACKUP_CHECK_SECONDS")
     if not raw:
         return DEFAULT_BACKUP_CHECK_SECONDS
@@ -68,22 +87,23 @@ def backup_check_interval() -> float:
 
 
 def run_scheduled_backup() -> None:
-    """Create the daily backup if it is due. Never raises."""
+    """Legt das tägliche Backup an, wenn es fällig ist. Wirft nie."""
     try:
         created = ensure_recent_backup()
         if created is not None:
             _LOGGER.info("Backup angelegt: %s", created.name)
-    except Exception as err:  # noqa: BLE001 - a failed backup must not stop the service
-        # The service keeps running; the next check tries again.
+    except Exception as err:  # ein gescheitertes Backup hält den Dienst nicht an
+        # Der Dienst läuft weiter; die nächste Prüfung versucht es erneut.
         _LOGGER.error("Tägliches Backup fehlgeschlagen: %s", err)
 
 
 async def backup_loop(stop: asyncio.Event, interval: float) -> None:
-    """Check every ``interval`` seconds whether the daily backup is due.
+    """Prüft alle ``interval`` Sekunden, ob das tägliche Backup fällig ist.
 
-    The add-on usually runs for weeks without a restart, so a check only at
-    start would not give daily backups. A running backup is never cancelled:
-    shutdown sets ``stop`` and waits until the current copy is finished.
+    Das Add-on läuft meist wochenlang ohne Neustart, eine Prüfung nur beim
+    Start ergäbe also keine täglichen Backups. Ein laufendes Backup wird nie
+    abgebrochen: Beim Herunterfahren wird ``stop`` gesetzt und gewartet, bis
+    die aktuelle Kopie fertig ist.
     """
     while True:
         try:
@@ -97,29 +117,138 @@ async def backup_loop(stop: asyncio.Event, interval: float) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialize_database()
+    apply_setup_file()
+    if not os.environ.get("SUPERVISOR_TOKEN") and not web_password():
+        _LOGGER.warning(
+            "Eigenständiger Betrieb ohne JOBRADAR_WEB_PASSWORD: Die Oberfläche ist für jeden offen, der den Port erreicht"
+        )
     for leftover in remove_stale_partials():
         _LOGGER.warning("Unvollständiges Backup entfernt: %s", leftover.name)
-    # First check before the app serves requests, as before.
+    # Erste Prüfung, bevor die App Anfragen bedient, wie bisher.
     await asyncio.to_thread(run_scheduled_backup)
     stop = asyncio.Event()
     task = asyncio.create_task(backup_loop(stop, backup_check_interval()))
+    options = load_options()
+    app.state.options = options
+    search_task = None
+    if options["search_time"]:
+        _LOGGER.info(
+            "Täglicher Suchlauf ab %s Uhr, Benachrichtigung: %s",
+            options["search_time"], options["notify_service"] or "aus",
+        )
+        search_task = asyncio.create_task(search_loop(stop, perform_search_run, options))
     try:
         yield
     finally:
-        # Home Assistant stops the app for a cold backup (SIGTERM). Finish a
-        # running backup copy, then exit; no database connection stays open
-        # because every request uses its own short-lived connection.
+        # Home Assistant stoppt die App für ein Cold-Backup (SIGTERM). Eine
+        # laufende Backup-Kopie wird fertig, dann endet der Dienst; offen bleibt
+        # keine Datenbankverbindung, weil jede Anfrage ihre eigene kurze nutzt.
         stop.set()
         await task
+        if search_task is not None:
+            await search_task
         _LOGGER.info("Jobradar beendet, Datenbank geschlossen")
 
 
 app = FastAPI(
     title="Jobradar",
-    version="0.4.0",
+    version="0.9.2",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
+# Oberfläche und Listen werden komprimiert übertragen (die Seite schrumpft auf rund ein Viertel).
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+# ---------- Anmeldung im eigenständigen Betrieb ----------
+# Als Home-Assistant-App meldet Home Assistant an (Ingress). Läuft Jobradar als gewöhnlicher
+# Container, schützt JOBRADAR_WEB_PASSWORD die Oberfläche und die API per HTTP Basic.
+LOGIN_LIMIT = 5
+LOGIN_WINDOW = 300.0
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+
+
+def web_password() -> str:
+    """Passwort der Oberfläche im eigenständigen Betrieb; leer heißt: keine eigene Anmeldung."""
+    if os.environ.get("SUPERVISOR_TOKEN"):
+        return ""
+    return os.environ.get("JOBRADAR_WEB_PASSWORD", "")
+
+
+def _basic_credentials(header: str | None) -> tuple[str, str]:
+    kind, _, value = (header or "").partition(" ")
+    if kind.lower() != "basic":
+        return "", ""
+    try:
+        user, _, password = base64.b64decode(value.strip(), validate=True).decode("utf-8").partition(":")
+    except ValueError:
+        return "", ""
+    return user, password
+
+
+def _bearer_token(header: str | None) -> str:
+    kind, _, value = (header or "").partition(" ")
+    return value.strip() if kind.lower() == "bearer" else ""
+
+
+def _note_login_failure(peer: str, recent: list[float], now: float) -> None:
+    if len(_LOGIN_FAILURES) > 1000:
+        _LOGIN_FAILURES.clear()
+    _LOGIN_FAILURES[peer] = [*recent, now]
+
+
+def _same_origin(request: Request) -> bool:
+    """Schreibende Anfragen nur von der eigenen Seite, nicht von fremden Seiten im selben Browser."""
+    site = request.headers.get("sec-fetch-site", "").lower()
+    if site and site not in ("same-origin", "none"):
+        return False
+    origin = request.headers.get("origin")
+    if origin is None:
+        return True
+    return urlsplit(origin).netloc.lower() == request.headers.get("host", "").lower()
+
+
+@app.middleware("http")
+async def web_login(request: Request, call_next):
+    password = web_password()
+    # /api/health bleibt offen, damit Container-Prüfungen und Überwachung ohne Passwort auskommen.
+    if not password or request.url.path == "/api/health":
+        return await call_next(request)
+    peer = request.client.host if request.client else ""
+    now = time.monotonic()
+    recent = [stamp for stamp in _LOGIN_FAILURES.get(peer, []) if now - stamp < LOGIN_WINDOW]
+    if len(recent) >= LOGIN_LIMIT:
+        return JSONResponse(
+            {"detail": "Zu viele Anmeldeversuche. Bitte fünf Minuten warten."},
+            status_code=429, headers={"Retry-After": str(int(LOGIN_WINDOW))},
+        )
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request):
+        return JSONResponse({"detail": "Anfrage von einer fremden Seite abgelehnt."}, status_code=403)
+    # Die Handy-App löst hier ihren Kopplungscode ein; sie hat noch keine Anmeldung.
+    if request.url.path == "/api/pair" and request.method == "POST":
+        request.state.login_recent = recent
+        return await call_next(request)
+    bearer = _bearer_token(request.headers.get("authorization"))
+    if bearer:
+        # Gekoppeltes Handy: eigenes Token statt des Passworts der Oberfläche.
+        with connect() as db:
+            device_id = device_for_token(db, bearer, now_iso())
+        if device_id is None:
+            _note_login_failure(peer, recent, now)
+            return JSONResponse({"detail": "Dieses Handy ist nicht mehr gekoppelt."}, status_code=401)
+        request.state.device_id = device_id
+        return await call_next(request)
+    user, given = _basic_credentials(request.headers.get("authorization"))
+    expected_user = os.environ.get("JOBRADAR_WEB_USER", "").strip() or "jobradar"
+    user_ok = hmac.compare_digest(user.encode(), expected_user.encode())
+    password_ok = hmac.compare_digest(given.encode(), password.encode())
+    if user_ok and password_ok:
+        return await call_next(request)
+    if user or given:
+        _note_login_failure(peer, recent, now)
+    return JSONResponse(
+        {"detail": "Anmeldung erforderlich."}, status_code=401,
+        headers={"WWW-Authenticate": 'Basic realm="Jobradar", charset="UTF-8"'},
+    )
 
 
 class JobCreate(BaseModel):
@@ -152,43 +281,14 @@ class RuleUpdate(BaseModel):
     data: dict[str, Any]
 
 
+# Die Oberfläche liegt als eigene Datei neben dem Code, damit sie sich wie eine
+# normale HTML-Seite bearbeiten lässt. Sie wird einmal beim Start gelesen.
+_PAGE = (Path(__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard() -> str:
-    return r"""<!doctype html>
-<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101827"><title>Jobradar</title>
-<style>
-:root{color-scheme:dark;--bg:#0b1220;--panel:#121d2e;--line:#26364d;--text:#edf3fb;--muted:#91a2b8;--accent:#73a7ff;--green:#55d6a1}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 80% -15%,#1c3656 0,transparent 42%),var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,sans-serif}.shell{max-width:1440px;margin:auto;padding:28px 34px 60px}.top,.welcome,.panel-head,.job,.dialog-head,.actions{display:flex;align-items:center;justify-content:space-between;gap:14px}.brand{display:flex;align-items:center;gap:13px}.logo{width:42px;height:42px;border-radius:14px;background:linear-gradient(135deg,#76b4ff,#6ce0ba);display:grid;place-items:center;color:#071522;font-size:23px;font-weight:900}.brand h1{font-size:21px;margin:0}.brand p,.welcome p{margin:1px 0 0;color:var(--muted);font-size:12px}.live{border:1px solid #285843;color:var(--green);background:#10291f;padding:7px 12px;border-radius:30px;font-size:12px}.welcome{margin:34px 0 22px;align-items:end}.welcome h2{font-size:clamp(25px,4vw,34px);letter-spacing:-1px;margin:0 0 5px}.welcome p{font-size:14px}.updated,.muted{color:var(--muted);font-size:12px}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:24px}.stat,.panel,.job{background:linear-gradient(145deg,rgba(24,39,59,.96),rgba(17,28,44,.96));border:1px solid var(--line);border-radius:17px}.stat{padding:17px 18px}.stat label{display:block;color:var(--muted);font-size:12px;margin-bottom:7px}.stat strong{font-size:28px}.stat small{display:block;color:var(--muted);font-size:11px}.content{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:18px}.panel{padding:19px}.panel h3{margin:0;font-size:16px}.filters{display:flex;gap:9px;flex-wrap:wrap;margin:16px 0}input,select,textarea{font:inherit;color:var(--text);background:#0d1726;border:1px solid var(--line);border-radius:10px;padding:10px 12px;outline:none;min-width:0}.filters input{flex:1;min-width:180px}.filters select{min-width:130px}.jobs{display:grid;gap:10px}.job{padding:15px 16px;cursor:pointer}.job:hover{border-color:#5278a7}.job h4{margin:0 0 4px;font-size:15px}.company{color:#c0cee0;font-size:13px}.meta{display:flex;flex-wrap:wrap;gap:7px 13px;margin-top:10px;color:var(--muted);font-size:12px}.score{min-width:53px;text-align:center;padding:7px 9px;border-radius:11px;background:#193653;color:#9dc8ff;font-weight:750}.empty{padding:34px 12px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:13px}.side{display:grid;gap:14px;align-content:start}.side .panel{padding:17px}.status-list{display:grid;gap:11px;margin-top:15px}.status-row{display:flex;justify-content:space-between;color:var(--muted);font-size:13px}.status-row b{color:var(--text)}.runbox{font-size:13px;color:var(--muted);line-height:1.8;margin-top:12px}.runbox strong{color:var(--text)}.detail{position:fixed;inset:0;background:#050a12b8;display:none;align-items:center;justify-content:center;padding:18px;z-index:5}.detail.open{display:flex}.dialog{width:min(620px,100%);max-height:90vh;overflow:auto;background:#132034;border:1px solid #344963;border-radius:18px;padding:22px}.dialog h3{margin:0 0 5px;font-size:21px}.dialog .meta{margin:12px 0 18px}.dialog textarea,.dialog select{width:100%;margin:7px 0 14px}.dialog textarea{min-height:100px;resize:vertical}.dialog label{display:block;color:var(--muted);font-size:12px}.score-breakdown{margin:0 0 18px;padding:13px;border:1px solid var(--line);border-radius:12px;background:#0d1726}.score-breakdown>strong{display:block;font-size:13px;margin-bottom:10px}.score-breakdown-items{display:grid;gap:9px}.score-factor{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;font-size:12px}.score-factor b{font-variant-numeric:tabular-nums}.score-factor small{grid-column:1/-1;color:var(--muted);font-size:11px}.btn{border:1px solid var(--line);background:#1b2c43;color:var(--text);border-radius:10px;padding:9px 12px;cursor:pointer;font-weight:600}.btn.primary{background:#2863a8;border-color:#3679c6}.actions a{color:#9dc8ff;text-decoration:none;font-size:13px}
-@media(max-width:900px){.content{grid-template-columns:1fr}.side{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:600px){.shell{padding:18px 14px 40px}.welcome{align-items:start;flex-direction:column}.stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.stat{padding:14px}.stat strong{font-size:24px}.side{grid-template-columns:1fr}.panel{padding:14px}.updated{display:none}}
-</style></head><body><main class="shell">
-<header class="top"><div class="brand"><div class="logo">⌕</div><div><h1>Jobradar</h1><p>Dein persönlicher IT-Karriere-Kompass</p></div></div><span class="live">● System bereit</span></header>
-<section class="welcome"><div><h2>Guten Morgen.</h2><p>Hier ist deine aktuelle Jobübersicht.</p></div><span class="updated" id="updated">Daten werden geladen …</span></section>
-<section class="stats"><div class="stat"><label>Alle Stellen</label><strong id="total">–</strong><small>in deiner Jobdatenbank</small></div><div class="stat"><label>Neu</label><strong id="new">–</strong><small>noch nicht bearbeitet</small></div><div class="stat"><label>Gemerkte Stellen</label><strong id="saved">–</strong><small>interessante Möglichkeiten</small></div><div class="stat"><label>Ø Match-Score</label><strong id="average">–</strong><small>über alle bewerteten Stellen</small></div></section>
-<section class="content"><div class="panel"><div class="panel-head"><h3>Stellenangebote</h3><span class="muted" id="result-count">0 Treffer</span></div><div class="filters"><input id="search" placeholder="Position, Unternehmen oder Ort suchen …"><select id="status"><option value="">Alle Status</option><option value="neu">Neu</option><option value="gemerkt">Gemerkt</option><option value="beworben">Beworben</option><option value="absage">Absage</option><option value="verworfen">Verworfen</option></select><select id="minimum"><option value="">Alle Scores</option><option value="55">Ab 55 Punkten</option><option value="70">Ab 70 Punkten</option><option value="85">Ab 85 Punkten</option></select></div><div class="jobs" id="jobs"><div class="empty">Stellenangebote werden geladen …</div></div></div>
-<aside class="side"><div class="panel"><div class="panel-head"><h3>Statusübersicht</h3></div><div class="status-list" id="status-list"></div></div><div class="panel"><div class="panel-head"><h3>Stellensuche</h3><button class="btn primary" id="run-search">Suche starten</button></div><div class="runbox" id="search-feedback">Starte einen manuellen Suchlauf über alle unterstützten, aktivierten Quellen.</div><div class="divider" style="height:1px;background:var(--line);margin:14px 0"></div><h3>Letzter Suchlauf</h3><div class="runbox" id="last-run">Noch keine Suchläufe erfasst.</div></div><div class="panel"><div class="panel-head"><h3>Suchquellen</h3><button class="btn" id="add-karriere-source">Karriere.NRW hinzufügen</button><button class="btn primary" id="add-source">+ Quelle</button></div><div class="status-list" id="sources"><div class="muted">Quellen werden geladen …</div></div></div><div class="panel"><div class="panel-head"><h3>Suchprofil</h3><button class="btn primary" id="edit-profile">Bearbeiten</button></div><div class="runbox" id="profile-summary">Profil wird geladen …</div></div><div class="panel"><div class="panel-head"><h3>Bewertungsregeln</h3><button class="btn primary" id="add-rule">+ Regel</button></div><div class="status-list" id="rules"><div class="muted">Regeln werden geladen …</div></div><p class="muted" style="margin:12px 0 0">Regeln werden gespeichert. Die automatische Score-Berechnung folgt separat.</p></div><div class="panel"><div class="panel-head"><h3>Datenübernahme</h3></div><p class="muted" style="margin:10px 0">Export des bisherigen Jobradars einlesen. Zuerst läuft ein Probelauf; übernommen wird erst nach Bestätigung.</p><input type="file" id="import-file" accept="application/json,.json" style="width:100%"><label style="display:flex;align-items:center;gap:9px;margin:10px 0;color:var(--muted);font-size:12px"><input id="import-overwrite" type="checkbox" style="min-width:auto"> Vorhandenes Suchprofil ersetzen</label><div class="actions"><button class="btn" id="import-check">Probelauf</button><button class="btn primary" id="import-apply" disabled>Übernehmen</button></div><div class="runbox" id="import-result" aria-live="polite"></div></div><div class="panel"><h3>Hinweis</h3><p class="muted">Karriere.NRW kann direkt über „Karriere.NRW hinzufügen“ eingerichtet werden. Deine Suchbegriffe werden aus dem Suchprofil übernommen; alternativ kannst du eigene Begriffe in der Quellenverwaltung hinterlegen.</p></div></aside></section></main>
-<div class="detail" id="detail"><div class="dialog"><div class="dialog-head"><div><h3 id="detail-title"></h3><div class="company" id="detail-company"></div></div><button class="btn" id="close">✕</button></div><div class="meta" id="detail-meta"></div><section class="score-breakdown" id="score-breakdown" aria-live="polite"><strong>So setzt sich der Match-Score zusammen</strong><div id="score-breakdown-items" class="score-breakdown-items"></div></section><section class="score-breakdown" id="imported-info" hidden><strong>Bisherige Einschätzung</strong><div id="imported-items" class="score-breakdown-items"></div></section><label for="detail-status">Status</label><select id="detail-status"><option value="neu">Neu</option><option value="gemerkt">Gemerkt</option><option value="beworben">Beworben</option><option value="absage">Absage</option><option value="verworfen">Verworfen</option></select><label for="detail-notes">Notizen</label><textarea id="detail-notes" placeholder="Deine Notizen zur Stelle …"></textarea><div class="actions"><a id="source-link" target="_blank" rel="noopener">Originalanzeige öffnen ↗</a><button class="btn primary" id="save">Änderungen speichern</button></div></div></div>
-<div class="detail" id="source-detail"><div class="dialog"><div class="dialog-head"><div><h3 id="source-heading">Suchquelle</h3><div class="muted">Quelle und Suchbegriffe verwalten</div></div><button class="btn" id="source-close">✕</button></div><form id="source-form"><label for="source-id">Technische ID</label><input id="source-id" required maxlength="100" placeholder="z. B. arbeitsagentur" style="width:100%;margin:7px 0 14px"><label for="source-name">Name</label><input id="source-name" required maxlength="200" style="width:100%;margin:7px 0 14px"><label for="source-type">Quellentyp</label><select id="source-type" style="width:100%;margin:7px 0 14px"><option value="web">Webseite</option><option value="api">API</option><option value="email">E-Mail</option><option value="manual">Manuell</option></select><label for="source-url">Basis-URL</label><input id="source-url" type="url" maxlength="2000" placeholder="https://…" style="width:100%;margin:7px 0 14px"><label for="source-queries">Suchbegriffe (eine Zeile pro Begriff)</label><textarea id="source-queries" placeholder="Systemadministrator&#10;IT-Infrastruktur" style="width:100%;margin:7px 0 14px"></textarea><label style="display:flex;align-items:center;gap:9px;margin:0 0 18px"><input id="source-enabled" type="checkbox" checked style="min-width:auto"> Quelle aktiv</label><div class="actions"><button type="button" class="btn" id="source-delete" style="display:none">Löschen</button><button type="submit" class="btn primary">Quelle speichern</button></div></form></div></div>
-<div class="detail" id="rule-detail"><div class="dialog"><div class="dialog-head"><div><h3 id="rule-heading">Bewertungsregel</h3><div class="muted">Begriffe und Gewichtung festlegen</div></div><button class="btn" id="rule-close">✕</button></div><form id="rule-form"><label for="r-id">Technische ID</label><input id="r-id" required maxlength="100" placeholder="z. B. linux-erfahrung" style="width:100%;margin:7px 0 14px"><label for="r-name">Name</label><input id="r-name" required maxlength="200" style="width:100%;margin:7px 0 14px"><label for="r-category">Regeltyp</label><select id="r-category" style="width:100%;margin:7px 0 14px"><option value="positive">Positiv – Treffer aufwerten</option><option value="negative">Negativ – Treffer abwerten</option><option value="exclude">Ausschluss – Treffer aussortieren</option></select><label for="r-terms">Suchbegriffe (eine Zeile pro Begriff)</label><textarea id="r-terms" style="width:100%;margin:7px 0 14px"></textarea><label for="r-weight">Gewichtung (-100 bis +100)</label><input id="r-weight" type="number" min="-100" max="100" value="10" style="width:100%;margin:7px 0 14px"><label for="r-description">Beschreibung (optional)</label><textarea id="r-description" style="width:100%;margin:7px 0 14px;min-height:65px"></textarea><label style="display:flex;align-items:center;gap:9px;margin:0 0 18px"><input id="r-enabled" type="checkbox" checked style="min-width:auto"> Regel aktiv</label><div class="actions"><button type="button" class="btn" id="rule-delete" style="display:none">Löschen</button><button type="submit" class="btn primary">Regel speichern</button></div></form></div></div><div class="detail" id="profile-detail"><div class="dialog"><div class="dialog-head"><div><h3>Suchprofil</h3><div class="muted">Deine Kriterien für passende Stellen</div></div><button class="btn" id="profile-close">✕</button></div><form id="profile-form"><label for="p-location">Suchregion</label><input id="p-location" placeholder="z. B. Krefeld" style="width:100%;margin:7px 0 14px"><label for="p-radius">Umkreis in Kilometern</label><input id="p-radius" type="number" min="0" max="1000" value="50" style="width:100%;margin:7px 0 14px"><label style="display:flex;align-items:center;gap:9px;margin:0 0 14px"><input id="p-remote" type="checkbox" style="min-width:auto"> Bundesweite Remote-Stellen berücksichtigen</label><label for="p-roles">Gewünschte Positionen (eine pro Zeile)</label><textarea id="p-roles" placeholder="Systemadministrator&#10;IT-Infrastruktur-Spezialist" style="width:100%;margin:7px 0 14px"></textarea><label for="p-skills">Kenntnisse (eine pro Zeile)</label><textarea id="p-skills" placeholder="Windows Server&#10;VMware vSphere&#10;Linux" style="width:100%;margin:7px 0 14px"></textarea><label for="p-salary">Gehaltsziel brutto/Jahr in Euro</label><input id="p-salary" type="number" min="0" step="1000" placeholder="70000" style="width:100%;margin:7px 0 14px"><label for="p-public">Mindestanforderung öffentlicher Dienst</label><input id="p-public" placeholder="z. B. TVöD EG 11 / TV-L EG 11" style="width:100%;margin:7px 0 14px"><label for="p-exclusions">Ausschlussunternehmen (eine pro Zeile)</label><textarea id="p-exclusions" placeholder="Unternehmen, die nicht angezeigt werden sollen" style="width:100%;margin:7px 0 14px"></textarea><div class="actions"><button type="submit" class="btn primary">Profil speichern</button></div></form></div></div>
-<script>
-const $=id=>document.getElementById(id);let selected=null,jobs=[];const names={neu:"Neu",gemerkt:"Gemerkt",beworben:"Beworben",absage:"Absage",verworfen:"Verworfen"};
-const safe=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));const date=s=>s?new Date(s).toLocaleDateString("de-DE"):"–";
-async function api(path,options={}){const r=await fetch(path,{headers:{"Content-Type":"application/json"},...options});if(!r.ok)throw new Error((await r.json().catch(()=>({detail:r.statusText}))).detail||r.statusText);return r.status===204?null:r.json()}
-function render(){const q=$("search").value.trim().toLowerCase(),st=$("status").value,min=Number($("minimum").value||0);const shown=jobs.filter(j=>(!st||j.status===st)&&(!min||(j.score??0)>=min)&&(!q||[j.title,j.company,j.location].some(v=>(v||"").toLowerCase().includes(q))));$("result-count").textContent=shown.length+" Treffer";$("jobs").innerHTML=shown.length?shown.map(j=>'<article class="job" data-id="'+safe(j.id)+'"><div><h4>'+safe(j.title)+'</h4><div class="company">'+safe(j.company||"Unternehmen unbekannt")+'</div><div class="meta"><span>⌖ '+safe(j.location||"Ort offen")+'</span><span>'+safe(names[j.status]||j.status)+'</span><span>Zuletzt gesehen: '+date(j.last_seen_at)+'</span></div></div><div class="score">'+(j.score??"–")+'<small style="display:block;font-size:9px;font-weight:500">MATCH</small></div></article>').join(""):'<div class="empty">Keine passenden Stellen gefunden.</div>';document.querySelectorAll(".job").forEach(el=>el.addEventListener("click",()=>openJob(el.dataset.id)))}
-let profileData={};function lines(value){return Array.isArray(value)?value.join("\n"):""}async function loadProfile(){try{const result=await api("api/profile");profileData=result.data||{};$("profile-summary").innerHTML='<strong>'+safe(profileData.location||"Keine Region festgelegt")+'</strong><br>Umkreis: '+safe(profileData.radius_km??50)+' km<br>'+(profileData.nationwide_remote?"Bundesweite Remote-Jobs aktiv":"Nur regionale Suche")+'<br>'+(profileData.roles?.length||0)+' Zielpositionen · '+(profileData.skills?.length||0)+' Kenntnisse<br>Gehaltsziel: '+(profileData.salary_min?Number(profileData.salary_min).toLocaleString("de-DE")+" €":"Nicht festgelegt");$("p-location").value=profileData.location||"";$("p-radius").value=profileData.radius_km??50;$("p-remote").checked=!!profileData.nationwide_remote;$("p-roles").value=lines(profileData.roles);$("p-skills").value=lines(profileData.skills);$("p-salary").value=profileData.salary_min??"";$("p-public").value=profileData.public_service_minimum||"";$("p-exclusions").value=lines(profileData.exclusions)}catch(e){$("profile-summary").textContent="Profil konnte nicht geladen werden: "+e.message}}async function saveProfile(e){e.preventDefault();const data={...profileData,location:$("p-location").value.trim(),radius_km:Number($("p-radius").value||0),nationwide_remote:$("p-remote").checked,roles:$("p-roles").value.split("\n").map(x=>x.trim()).filter(Boolean),skills:$("p-skills").value.split("\n").map(x=>x.trim()).filter(Boolean),salary_min:$("p-salary").value?Number($("p-salary").value):null,public_service_minimum:$("p-public").value.trim(),exclusions:$("p-exclusions").value.split("\n").map(x=>x.trim()).filter(Boolean)};try{await api("api/profile",{method:"PUT",body:JSON.stringify({data})});profileData=data;$("profile-detail").classList.remove("open");await loadProfile()}catch(e){alert("Profil konnte nicht gespeichert werden: "+e.message)}}$("edit-profile").onclick=()=>$("profile-detail").classList.add("open");$("profile-close").onclick=()=>$("profile-detail").classList.remove("open");$("profile-form").onsubmit=saveProfile;
-let ruleItems=[],editingRule=null;async function loadRules(){try{const d=await api("api/rules");ruleItems=d.items||[];$("rules").innerHTML=ruleItems.length?ruleItems.map(r=>'<div class="status-row" style="align-items:center;gap:8px"><span><b style="color:var(--text)">'+safe(r.data.name||r.id)+'</b><small style="display:block;color:var(--muted)">'+safe(({positive:"Positiv",negative:"Negativ",exclude:"Ausschluss"})[r.data.category]||"Regel")+' · '+(r.data.enabled===false?"Pausiert":"Aktiv")+' · Gewicht '+safe(r.data.weight??0)+'</small></span><button class="btn" data-rule="'+safe(r.id)+'" style="padding:5px 8px">Bearbeiten</button></div>').join(""):'<div class="muted">Noch keine Bewertungsregeln angelegt.</div>';document.querySelectorAll("[data-rule]").forEach(b=>b.onclick=()=>editRule(b.dataset.rule))}catch(e){$("rules").textContent="Regeln konnten nicht geladen werden: "+e.message}}function editRule(id){editingRule=ruleItems.find(r=>r.id===id)||null;const d=editingRule?.data||{};$("rule-heading").textContent=editingRule?"Regel bearbeiten":"Regel hinzufügen";$("r-id").value=editingRule?.id||"";$("r-id").disabled=!!editingRule;$("r-name").value=d.name||"";$("r-category").value=d.category||"positive";$("r-terms").value=(d.terms||[]).join("\n");$("r-weight").value=d.weight??10;$("r-description").value=d.description||"";$("r-enabled").checked=d.enabled!==false;$("rule-delete").style.display=editingRule?"inline-block":"none";$("rule-detail").classList.add("open")}async function saveRule(e){e.preventDefault();const id=$("r-id").value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g,"-");const weight=Number($("r-weight").value);if(!id||!Number.isFinite(weight)||weight < -100||weight > 100){alert("Bitte ID und Gewichtung prüfen.");return}const data={name:$("r-name").value.trim(),category:$("r-category").value,terms:$("r-terms").value.split("\n").map(x=>x.trim()).filter(Boolean),weight,description:$("r-description").value.trim(),enabled:$("r-enabled").checked};try{await api("api/rules/"+encodeURIComponent(id),{method:"PUT",body:JSON.stringify({data})});$("rule-detail").classList.remove("open");await loadRules()}catch(e){alert("Regel konnte nicht gespeichert werden: "+e.message)}}async function deleteRule(){if(!editingRule||!confirm("Regel wirklich löschen?"))return;try{await api("api/rules/"+encodeURIComponent(editingRule.id),{method:"DELETE"});$("rule-detail").classList.remove("open");await loadRules()}catch(e){alert("Löschen fehlgeschlagen: "+e.message)}}$("add-rule").onclick=()=>editRule(null);$("rule-close").onclick=()=>$("rule-detail").classList.remove("open");$("rule-form").onsubmit=saveRule;$("rule-delete").onclick=deleteRule;
-let sourceItems=[],editingSource=null;async function loadSources(){try{const data=await api("api/sources");sourceItems=data.items;$("sources").innerHTML=sourceItems.length?sourceItems.map(s=>'<div class="status-row" style="align-items:center;gap:8px"><span><b style="color:var(--text)">'+safe(s.name)+'</b><small style="display:block;color:var(--muted)">'+safe(({web:"Web",api:"API",email:"E-Mail",manual:"Manuell"})[s.source_type]||s.source_type)+' · '+(s.enabled?"Aktiv":"Pausiert")+'</small></span><button class="btn" data-source="'+safe(s.id)+'" style="padding:5px 8px">Bearbeiten</button></div>').join(""):'<div class="muted">Noch keine Quellen angelegt.</div>';document.querySelectorAll("[data-source]").forEach(b=>b.onclick=()=>editSource(b.dataset.source))}catch(e){$("sources").textContent="Quellen konnten nicht geladen werden: "+e.message}}function editSource(id){editingSource=sourceItems.find(s=>s.id===id)||null;$("source-heading").textContent=editingSource?"Quelle bearbeiten":"Quelle hinzufügen";$("source-id").value=editingSource?.id||"";$("source-id").disabled=!!editingSource;$("source-name").value=editingSource?.name||"";$("source-type").value=editingSource?.source_type||"web";$("source-url").value=editingSource?.base_url||"";$("source-queries").value=(editingSource?.queries||[]).join("\n");$("source-enabled").checked=editingSource?.enabled??true;$("source-delete").style.display=editingSource?"inline-block":"none";$("source-detail").classList.add("open")}async function saveSource(e){e.preventDefault();const id=$("source-id").value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g,"-");if(!id){alert("Bitte eine gültige ID eingeben.");return}const payload={name:$("source-name").value.trim(),source_type:$("source-type").value,base_url:$("source-url").value.trim()||null,enabled:$("source-enabled").checked,queries:$("source-queries").value.split("\n").map(x=>x.trim()).filter(Boolean),config:{}};try{await api("api/sources/"+encodeURIComponent(id),{method:"PUT",body:JSON.stringify(payload)});$("source-detail").classList.remove("open");await loadSources()}catch(e){alert("Quelle konnte nicht gespeichert werden: "+e.message)}}async function deleteSource(){if(!editingSource||!confirm("Quelle \""+editingSource.name+"\" wirklich löschen?"))return;try{await api("api/sources/"+encodeURIComponent(editingSource.id),{method:"DELETE"});$("source-detail").classList.remove("open");await loadSources()}catch(e){alert("Löschen fehlgeschlagen: "+e.message)}}async function addKarriereSource(){if(sourceItems.some(s=>s.id==="karriere-nrw")){alert("Karriere.NRW ist bereits eingerichtet. Du kannst die Quelle über „Bearbeiten“ anpassen.");return}try{await api("api/sources/karriere-nrw",{method:"PUT",body:JSON.stringify({name:"Karriere.NRW",source_type:"api",base_url:"https://api.karriere.nrw/v1.0/opennrw",enabled:true,queries:[],config:{limit:50}})});await loadSources();alert("Karriere.NRW wurde aktiviert. Die Suchbegriffe und der Umkreis können im Suchprofil angepasst werden.")}catch(e){alert("Karriere.NRW konnte nicht eingerichtet werden: "+e.message)}}$("add-karriere-source").onclick=addKarriereSource;$("add-source").onclick=()=>editSource(null);$("source-close").onclick=()=>$("source-detail").classList.remove("open");$("source-form").onsubmit=saveSource;$("source-delete").onclick=deleteSource;
-async function runSearch(){const button=$("run-search"),feedback=$("search-feedback");button.disabled=true;button.textContent="Suche läuft …";feedback.textContent="Quellen werden abgefragt. Das kann einen Moment dauern.";try{const result=await api("api/search/run",{method:"POST"});const run=result.run;feedback.textContent="Abgeschlossen: "+run.jobs_found+" Anzeigen gefunden, davon "+run.jobs_new+" neu. Tatsächlich abgefragt: "+result.sources_checked+" Quelle(n)."+(result.sources_skipped?.length?" Noch nicht angebunden: "+result.sources_skipped.map(s=>s.name).join(", ")+".":"")+(result.errors?.length?" Fehler: "+result.errors.join("; "):"");await refresh();}catch(e){feedback.textContent="Suchlauf fehlgeschlagen: "+e.message;}finally{button.disabled=false;button.textContent="Suche starten";}}
-$("run-search").onclick=runSearch;
-let importPayload=null;
-function importReport(r){const c=r.collections||{};const parts=Object.entries(c).map(([k,v])=>safe(k)+": "+v.to_import+" von "+v.found+(v.already_imported?" ("+v.already_imported+" schon übernommen)":""));let html='<strong>'+(r.applied?"Übernommen":(r.dry_run?"Probelauf":"Nicht übernommen"))+'</strong><br>'+parts.join("<br>");if(r.errors&&r.errors.length)html+='<br><strong style="color:#ff9b9b">Fehler ('+r.errors.length+')</strong><br>'+r.errors.map(safe).join("<br>");if(r.warnings&&r.warnings.length)html+='<br><strong>Hinweise ('+r.warnings.length+')</strong><br>'+r.warnings.slice(0,12).map(safe).join("<br>")+(r.warnings.length>12?"<br>…":"");return html}
-async function postImport(dry){const r=await fetch("api/import?dry_run="+dry+"&overwrite_profile="+$("import-overwrite").checked,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(importPayload)});const body=await r.json().catch(()=>({}));if(!r.ok&&!body.collections)throw new Error(typeof body.detail==="string"?body.detail:r.statusText);return body}
-async function importCheck(){$("import-apply").disabled=true;const f=$("import-file").files[0];if(!f){$("import-result").textContent="Bitte zuerst die Exportdatei auswählen.";return}try{importPayload=JSON.parse(await f.text());const r=await postImport(true);$("import-result").innerHTML=importReport(r);$("import-apply").disabled=r.errors.length>0}catch(e){importPayload=null;$("import-result").textContent="Probelauf fehlgeschlagen: "+e.message}}
-async function importApply(){if(!importPayload||!confirm("Daten jetzt übernehmen?"))return;$("import-apply").disabled=true;try{const r=await postImport(false);$("import-result").innerHTML=importReport(r);await refresh();loadProfile();loadRules()}catch(e){$("import-result").textContent="Übernahme fehlgeschlagen: "+e.message}}
-$("import-check").onclick=importCheck;$("import-apply").onclick=importApply;$("import-file").onchange=()=>{importPayload=null;$("import-apply").disabled=true;$("import-result").textContent="Datei gewählt. Jetzt den Probelauf starten."};$("import-overwrite").onchange=()=>{$("import-apply").disabled=true};
-async function refresh(){try{const pair=await Promise.all([api("api/overview"),api("api/jobs?limit=200")]);const o=pair[0];jobs=pair[1].items;$("total").textContent=o.jobs_total;$("new").textContent=o.jobs_by_status.neu||0;$("saved").textContent=o.jobs_by_status.gemerkt||0;$("average").textContent=o.average_score==null?"–":o.average_score;$("status-list").innerHTML=Object.entries(names).map(([k,v])=>'<div class="status-row"><span>'+v+'</span><b>'+(o.jobs_by_status[k]||0)+'</b></div>').join("");$("last-run").innerHTML=o.latest_run?'<strong>'+safe(o.latest_run.status)+'</strong><br>'+date(o.latest_run.started_at)+'<br>'+o.latest_run.jobs_found+' Anzeigen gefunden · '+o.latest_run.jobs_new+' neu':"Noch keine Suchläufe erfasst.";$("updated").textContent="Aktualisiert: "+new Date().toLocaleTimeString("de-DE",{hour:"2-digit",minute:"2-digit"});render()}catch(e){$("jobs").innerHTML='<div class="empty">Daten konnten nicht geladen werden: '+safe(e.message)+'</div>';$("updated").textContent="Verbindung fehlgeschlagen"}}
-async function openJob(id){try{selected=await api("api/jobs/"+encodeURIComponent(id));$("detail-title").textContent=selected.title;$("detail-company").textContent=selected.company||"Unternehmen unbekannt";$("detail-meta").textContent=[selected.location,selected.source,selected.score!=null?selected.score+" Match-Punkte":null].filter(Boolean).join(" · ");const factors=selected.score_breakdown||[];$("score-breakdown-items").innerHTML=factors.length?factors.map(f=>'<div class="score-factor"><span>'+safe(f.label)+'</span><b>'+(Number(f.points)>0?"+":"")+Number(f.points)+' Pkt.</b><small>'+safe(f.detail)+'</small></div>').join(""):'<span class="muted">Keine Bewertungsdetails verfügbar.</span>';const imp=selected.imported;$("imported-info").hidden=!imp;if(imp){$("imported-items").innerHTML=[["Passt, weil",imp.why],["Aber",imp.concerns],["Gehalt",imp.salary],["Homeoffice",imp.homeoffice===true?"ja":imp.homeoffice===false?"nein":""],["Veröffentlicht",imp.published]].filter(x=>x[1]).map(x=>'<div class="score-factor"><span>'+safe(x[0])+'</span><small>'+safe(x[1])+'</small></div>').join("")||'<span class="muted">Keine weiteren Angaben.</span>'}$("detail-status").value=selected.status;$("detail-notes").value=selected.notes||"";$("source-link").href=selected.url||"#";$("source-link").style.visibility=selected.url?"visible":"hidden";$("detail").classList.add("open")}catch(e){alert(e.message)}}
-$("close").onclick=()=>$("detail").classList.remove("open");$("detail").addEventListener("click",e=>{if(e.target===$("detail"))$("detail").classList.remove("open")});$("save").onclick=async()=>{if(!selected)return;try{await api("api/jobs/"+encodeURIComponent(selected.id),{method:"PATCH",body:JSON.stringify({status:$("detail-status").value,notes:$("detail-notes").value})});$("detail").classList.remove("open");await refresh()}catch(e){alert("Speichern fehlgeschlagen: "+e.message)}};["search","status","minimum"].forEach(id=>$(id).addEventListener(id==="search"?"input":"change",render));refresh();loadSources();loadProfile();loadRules();
-</script></body></html>"""
+    return _PAGE
 
 
 @app.get("/api/health")
@@ -198,8 +298,121 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/meta")
-def metadata() -> dict[str, str]:
-    return {"name": "Jobradar", "version": app.version, "mode": "standalone"}
+def metadata() -> dict[str, Any]:
+    return {
+        "name": "Jobradar",
+        "version": app.version,
+        "mode": "standalone",
+        # Die Handy-App erreicht nur den eigenständigen Dienst, nicht Home-Assistant-Ingress.
+        "pairing": not os.environ.get("SUPERVISOR_TOKEN"),
+    }
+
+
+@app.get("/qrcode.js", include_in_schema=False)
+def qrcode_script() -> FileResponse:
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "static", "qrcode.js"),
+        media_type="text/javascript",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+# ---------- Handy-App ----------
+class PairingCreate(BaseModel):
+    server_url: str = Field(min_length=1, max_length=300)
+
+
+class PairRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    pairing_secret: str = Field(min_length=1, max_length=200)
+    device_name: str = Field(default="Handy", max_length=80)
+
+
+def _web_session_only(request: Request) -> None:
+    """Geräte verwalten darf nur die Oberfläche, kein gekoppeltes Handy."""
+    if getattr(request.state, "device_id", None):
+        raise HTTPException(status_code=403, detail="Geräte lassen sich nur in der Weboberfläche verwalten.")
+    if os.environ.get("SUPERVISOR_TOKEN"):
+        raise HTTPException(
+            status_code=409,
+            detail="Die Handy-App braucht den eigenständigen Jobradar (Docker), nicht die Home-Assistant-App.",
+        )
+
+
+@app.post("/api/pairing", status_code=201)
+def create_pairing(payload: PairingCreate, request: Request) -> dict[str, Any]:
+    """Neuer einmaliger Kopplungscode für die Handy-App; ein früherer wird ungültig."""
+    _web_session_only(request)
+    try:
+        server_url = normalize_server_url(payload.server_url)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    return {
+        "type": PAYLOAD_TYPE,
+        "version": PAYLOAD_VERSION,
+        "server_url": server_url,
+        "pairing_secret": new_pairing_secret(),
+        "expires_in": 600,
+    }
+
+
+@app.post("/api/pair", status_code=201)
+def pair_device(payload: PairRequest, request: Request) -> dict[str, Any]:
+    """Tauscht den Kopplungscode gegen ein Geräte-Token."""
+    if not redeem_pairing_secret(payload.pairing_secret):
+        recent = getattr(request.state, "login_recent", None)
+        if recent is not None:
+            peer = request.client.host if request.client else ""
+            _note_login_failure(peer, recent, time.monotonic())
+        raise HTTPException(
+            status_code=403,
+            detail="Der Kopplungscode ist abgelaufen oder schon benutzt. Erzeuge in Jobradar einen neuen.",
+        )
+    with connect() as db:
+        device = create_device(db, payload.device_name or "Handy", now_iso())
+    return {**device, "name": payload.device_name or "Handy", "version": app.version}
+
+
+@app.get("/api/devices")
+def list_devices(request: Request) -> dict[str, Any]:
+    _web_session_only(request)
+    with connect() as db:
+        rows = db.execute(
+            "SELECT id, name, created_at, last_seen_at FROM devices ORDER BY created_at DESC"
+        ).fetchall()
+    return {"items": [dict(row) for row in rows]}
+
+
+@app.delete("/api/devices/{device_id}", status_code=204)
+def delete_device(device_id: str, request: Request) -> None:
+    _web_session_only(request)
+    with connect() as db:
+        cursor = db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Gerät nicht gefunden")
+
+
+@app.delete("/api/session", status_code=204)
+def end_session(request: Request) -> None:
+    """Die Handy-App meldet sich ab: Ihr Token gilt danach nicht mehr."""
+    device_id = getattr(request.state, "device_id", None)
+    if not device_id:
+        raise HTTPException(status_code=400, detail="Nur für gekoppelte Handys.")
+    with connect() as db:
+        db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+
+
+@app.get("/api/schedule")
+def schedule() -> dict[str, Any]:
+    """Täglicher Suchplan laut den App-Optionen."""
+    options = getattr(app.state, "options", None) or load_options()
+    return {
+        "search_time": options["search_time"] or None,
+        "notify": bool(options["notify_service"]),
+        "notify_min_score": options["notify_min_score"],
+        "last_scheduled": last_scheduled_date(),
+        "supported_sources": sorted(SOURCE_ADAPTERS),
+    }
 
 
 @app.get("/api/backups")
@@ -208,7 +421,7 @@ def backups() -> dict[str, Any]:
         {
             "file": path.name,
             "size_bytes": path.stat().st_size,
-            "created_at": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+            "created_at": datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(),
         }
         for path in list_backups()
     ]
@@ -226,6 +439,19 @@ def create_manual_backup() -> dict[str, Any]:
     return info
 
 
+# Feste Sortierungen; nie Nutzereingaben in ORDER BY einsetzen.
+_JOB_ORDER = {
+    "score": "COALESCE(score, 0) DESC, first_seen_at DESC",
+    "neu": "first_seen_at DESC, COALESCE(score, 0) DESC",
+    "gesehen": "last_seen_at DESC, COALESCE(score, 0) DESC",
+    "ort": "COALESCE(NULLIF(location, ''), 'zzz') COLLATE NOCASE ASC, COALESCE(score, 0) DESC",
+    "status": "COALESCE(status_changed_at, updated_at) DESC",
+}
+
+
+_JOB_LIST_COLUMNS = "id,title,company,location,url,source,score,status,published_at,first_seen_at,last_seen_at,updated_at"
+
+
 @app.get("/api/jobs")
 def list_jobs(
     status: JobStatus | None = None,
@@ -233,7 +459,11 @@ def list_jobs(
     min_score: int | None = Query(default=None, ge=0, le=100),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    sort: Literal["score", "neu", "gesehen", "ort", "status"] = "score",
+    compact: bool = False,
 ) -> dict[str, Any]:
+    # compact lässt Beschreibung, Notizen und Rohdaten weg – die Liste in der Oberfläche braucht sie nicht.
+    columns = _JOB_LIST_COLUMNS if compact else "*"
     clauses: list[str] = []
     params: list[Any] = []
     if status:
@@ -250,7 +480,7 @@ def list_jobs(
     with connect() as db:
         total = db.execute(f"SELECT COUNT(*) FROM jobs {where}", params).fetchone()[0]
         rows = db.execute(
-            f"SELECT * FROM jobs {where} ORDER BY COALESCE(score, 0) DESC, first_seen_at DESC LIMIT ? OFFSET ?",
+            f"SELECT {columns} FROM jobs {where} ORDER BY {_JOB_ORDER[sort]} LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
     return {"items": [dict(row) for row in rows], "total": total, "limit": limit, "offset": offset}
@@ -275,7 +505,7 @@ def create_job(payload: JobCreate) -> dict[str, Any]:
     return dict(row)
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id:path}")
 def get_job(job_id: str) -> dict[str, Any]:
     with connect() as db:
         row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -285,9 +515,17 @@ def get_job(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Stelle nicht gefunden")
 
     job = dict(row)
+    with connect() as db:
+        job["status_history"] = [
+            dict(event)
+            for event in db.execute(
+                "SELECT status, previous, at FROM job_status_events WHERE job_id = ? ORDER BY at, id",
+                (job_id,),
+            ).fetchall()
+        ]
     imported = imported_details(job.get("import_json"))
     if job.get("imported_score") is not None:
-        # Imported jobs keep the assessment of the previous Jobradar; it is not recalculated here.
+        # Importierte Stellen behalten die Bewertung des bisherigen Jobradar, ohne Neuberechnung.
         breakdown = [{
             "label": "Übernommene Bewertung",
             "points": int(job["imported_score"]),
@@ -315,8 +553,8 @@ def get_job(job_id: str) -> dict[str, Any]:
     evaluation = evaluate_vacancy_detailed(job, profile, rules)
     breakdown = evaluation["breakdown"]
 
-    # Stored base scores may come from an earlier profile/rule version.
-    # Reconcile the current explanation with that persisted value transparently.
+    # Gespeicherte Basiswerte können aus einer früheren Profil- oder Regelversion stammen.
+    # Die aktuelle Erklärung wird nachvollziehbar mit diesem gespeicherten Wert abgeglichen.
     stored_base_score = job.get("base_score")
     current_score = job.get("score")
     calculated_base_score = evaluation["score"]
@@ -353,7 +591,7 @@ def import_export(
     dry_run: bool = Query(default=True),
     overwrite_profile: bool = Query(default=False),
 ) -> Any:
-    """Check a Jobradar export (default) or apply it when ``dry_run=false``."""
+    """Prüft einen Jobradar-Export (Standard) oder übernimmt ihn bei ``dry_run=false``."""
     with connect() as db:
         report = run_import(db, payload, dry_run=dry_run, overwrite_profile=overwrite_profile, now=now_iso())
     if not dry_run and report["errors"]:
@@ -383,16 +621,25 @@ def list_imports() -> dict[str, Any]:
     return {"items": items, "archived_documents": archived}
 
 
-@app.patch("/api/jobs/{job_id}")
+@app.patch("/api/jobs/{job_id:path}")
 def update_job(job_id: str, payload: JobPatch) -> dict[str, Any]:
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status_code=400, detail="Keine Änderungen übergeben")
     if all(value is None for value in changes.values()):
         raise HTTPException(status_code=400, detail="Änderungswerte dürfen nicht null sein")
-    changes["updated_at"] = now_iso()
-    assignments = ", ".join(f"{key} = ?" for key in changes)
+    now = now_iso()
+    changes["updated_at"] = now
     with connect() as db:
+        current = db.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        status_changed = current is not None and "status" in changes and changes["status"] != current["status"]
+        if status_changed:
+            changes["status_changed_at"] = now
+            db.execute(
+                "INSERT INTO job_status_events (job_id, status, previous, at) VALUES (?, ?, ?, ?)",
+                (job_id, changes["status"], current["status"], now),
+            )
+        assignments = ", ".join(f"{key} = ?" for key in changes)
         cursor = db.execute(
             f"UPDATE jobs SET {assignments} WHERE id = ?",
             [*changes.values(), job_id],
@@ -412,7 +659,7 @@ def _learning_terms(text: str | None) -> set[str]:
 
 
 def _apply_learning_scores(db: Any) -> None:
-    """Recalculate scores from immutable base scores and explicit user feedback."""
+    """Berechnet die Punkte neu aus unveränderlichen Basiswerten und ausdrücklichem Feedback."""
     examples = db.execute(
         "SELECT title, description, status FROM jobs WHERE status IN ('gemerkt','verworfen')"
     ).fetchall()
@@ -462,7 +709,7 @@ def list_rules() -> dict[str, list[dict[str, Any]]]:
     return {"items": [{"id": row["id"], "data": json.loads(row["data_json"]), "updated_at": row["updated_at"]} for row in rows]}
 
 
-@app.put("/api/rules/{rule_id}")
+@app.put("/api/rules/{rule_id:path}")
 def save_rule(rule_id: str, payload: RuleUpdate) -> dict[str, Any]:
     if not rule_id.strip() or len(rule_id) > 100:
         raise HTTPException(status_code=400, detail="Ungültige Regel-ID")
@@ -575,36 +822,43 @@ def list_sources() -> dict[str, Any]:
                 "source_type": row["source_type"],
                 "base_url": row["base_url"],
                 "enabled": bool(row["enabled"]),
+                # Abgefragt wird nur, wofür es einen Adapter gibt; alles andere ist eine Merkliste.
+                "searchable": row["id"] in SOURCE_ADAPTERS and row["source_type"] == "api",
                 "queries": json.loads(row["query_json"]),
                 "config": json.loads(row["config_json"]),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
             for row in rows
-        ]
+        ],
+        "supported": sorted(SOURCE_ADAPTERS),
     }
 
 
-@app.put("/api/sources/{source_id}")
+def _upsert_source(db: Any, source_id: str, payload: SourceUpdate, updated: str) -> None:
+    db.execute(
+        """INSERT INTO job_sources
+        (id, name, source_type, base_url, enabled, query_json, config_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+        name=excluded.name, source_type=excluded.source_type, base_url=excluded.base_url,
+        enabled=excluded.enabled, query_json=excluded.query_json,
+        config_json=excluded.config_json, updated_at=excluded.updated_at""",
+        (
+            source_id, payload.name, payload.source_type, payload.base_url,
+            int(payload.enabled), json.dumps(payload.queries, ensure_ascii=False),
+            json.dumps(payload.config, ensure_ascii=False), updated, updated,
+        ),
+    )
+
+
+@app.put("/api/sources/{source_id:path}")
 def save_source(source_id: str, payload: SourceUpdate) -> dict[str, Any]:
     if not source_id.strip() or len(source_id) > 100:
         raise HTTPException(status_code=400, detail="Ungültige Quellen-ID")
     updated = now_iso()
     with connect() as db:
-        db.execute(
-            """INSERT INTO job_sources
-            (id, name, source_type, base_url, enabled, query_json, config_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-            name=excluded.name, source_type=excluded.source_type, base_url=excluded.base_url,
-            enabled=excluded.enabled, query_json=excluded.query_json,
-            config_json=excluded.config_json, updated_at=excluded.updated_at""",
-            (
-                source_id, payload.name, payload.source_type, payload.base_url,
-                int(payload.enabled), json.dumps(payload.queries, ensure_ascii=False),
-                json.dumps(payload.config, ensure_ascii=False), updated, updated,
-            ),
-        )
+        _upsert_source(db, source_id, payload, updated)
     return {
         "id": source_id,
         **payload.model_dump(),
@@ -612,7 +866,7 @@ def save_source(source_id: str, payload: SourceUpdate) -> dict[str, Any]:
     }
 
 
-@app.delete("/api/rules/{rule_id}", status_code=204)
+@app.delete("/api/rules/{rule_id:path}", status_code=204)
 def delete_rule(rule_id: str) -> None:
     with connect() as db:
         cursor = db.execute("DELETE FROM search_rules WHERE id = ?", (rule_id,))
@@ -620,7 +874,7 @@ def delete_rule(rule_id: str) -> None:
             raise HTTPException(status_code=404, detail="Regel nicht gefunden")
 
 
-@app.delete("/api/sources/{source_id}", status_code=204)
+@app.delete("/api/sources/{source_id:path}", status_code=204)
 def delete_source(source_id: str) -> None:
     with connect() as db:
         cursor = db.execute("DELETE FROM job_sources WHERE id = ?", (source_id,))
@@ -628,9 +882,169 @@ def delete_source(source_id: str) -> None:
             raise HTTPException(status_code=404, detail="Quelle nicht gefunden")
 
 
-@app.post("/api/search/run", status_code=200)
-def run_enabled_search() -> dict[str, Any]:
-    """Run the supported public source adapters and persist normalized vacancies."""
+def _source_settings(source: Any, profile: dict[str, Any]) -> dict[str, Any]:
+    """Suchbegriffe und Optionen einer Quelle, ersatzweise aus dem Profil."""
+    queries = json.loads(source["query_json"]) or profile.get("roles", [])
+    config = json.loads(source["config_json"])
+    radius = config.get("radius_km", profile.get("radius_km", 50))
+    return {
+        "queries": queries,
+        "config": config,
+        "location": config.get("location") or profile.get("location"),
+        "radius_km": int(radius) if radius is not None else None,
+    }
+
+
+def _search_karriere_nrw(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
+    settings = _source_settings(source, profile)
+    return search_vacancies(
+        terms=settings["queries"],
+        location=settings["location"],
+        radius_km=settings["radius_km"],
+        limit=int(settings["config"].get("limit", 50)),
+    )
+
+
+def _search_arbeitsagentur(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
+    settings = _source_settings(source, profile)
+    config = settings["config"]
+    return search_arbeitsagentur(
+        terms=settings["queries"],
+        location=settings["location"],
+        radius_km=settings["radius_km"],
+        include_remote=bool(config.get("include_remote", profile.get("nationwide_remote", False))),
+        days=int(config.get("days", 7)),
+        limit=int(config.get("limit", 150)),
+        max_details=int(config.get("max_details", 40)),
+        exclude_temp_agencies=bool(config.get("exclude_temp_agencies", False)),
+        known_ids=known_ids,
+    )
+
+
+def _search_bund(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
+    settings = _source_settings(source, profile)
+    return search_bund(
+        terms=settings["queries"],
+        location=settings["location"],
+        radius_km=settings["radius_km"],
+        limit=int(settings["config"].get("limit", 150)),
+    )
+
+
+# Quellen mit funktionierendem Adapter. Andere aktivierte Quellen gelten als übersprungen.
+SOURCE_ADAPTERS: dict[str, Any] = {
+    "karriere-nrw": _search_karriere_nrw,
+    "arbeitsagentur": _search_arbeitsagentur,
+    "bund": _search_bund,
+}
+
+
+# ---------- Einrichtungsdatei ----------
+# Im eigenständigen Betrieb lassen sich Suchprofil, Quellen und Bewertungsregeln als Datei
+# vorgeben: data/einrichtung.json wird beim Start einmal übernommen und danach umbenannt.
+SETUP_FILE_NAME = "einrichtung.json"
+SETUP_SECTIONS = {"profil", "quellen", "regeln"}
+
+
+def setup_file_path() -> str:
+    return os.environ.get("JOBRADAR_SETUP_FILE") or os.path.join(
+        os.path.dirname(database_path()), SETUP_FILE_NAME
+    )
+
+
+def _valid_id(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 100:
+        raise ValueError(f"Ungültige ID: {value!r}")
+    return value.strip()
+
+
+def apply_setup_file(path: str | None = None) -> dict[str, Any] | None:
+    """Übernimmt Suchprofil, Quellen und Regeln aus der Einrichtungsdatei, falls vorhanden.
+
+    Alles oder nichts: Ist die Datei fehlerhaft, bleibt sie liegen und nichts wird geändert.
+    Danach heißt sie ``einrichtung.json.uebernommen-<Zeit>``, damit ein Neustart sie nicht
+    erneut anwendet. Ein vorhandenes Suchprofil wird ersetzt, Quellen und Regeln mit
+    derselben ID werden aktualisiert, alle anderen bleiben unverändert.
+    """
+    path = path or setup_file_path()
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError("Die Datei muss ein JSON-Objekt enthalten")
+        unknown = sorted(set(data) - SETUP_SECTIONS)
+        if unknown:
+            raise ValueError(f"Unbekannte Abschnitte: {', '.join(unknown)}")
+        profile = ProfileUpdate(data=data["profil"]) if "profil" in data else None
+        sources = [
+            (_valid_id(item.get("id")), SourceUpdate(**{k: v for k, v in item.items() if k != "id"}))
+            for item in data.get("quellen", [])
+        ]
+        rules = [
+            (_valid_id(item.get("id")), RuleUpdate(data=item.get("data")))
+            for item in data.get("regeln", [])
+        ]
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        # ValidationError von pydantic ist ein ValueError.
+        _LOGGER.error("Einrichtungsdatei %s nicht übernommen: %s", path, exc)
+        return {"applied": False, "error": str(exc)}
+
+    updated = now_iso()
+    with connect() as db:
+        if profile is not None:
+            db.execute(
+                """INSERT INTO profile (id, data_json, updated_at) VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at""",
+                (json.dumps(profile.data, ensure_ascii=False), updated),
+            )
+        for source_id, source in sources:
+            _upsert_source(db, source_id, source, updated)
+        for rule_id, rule in rules:
+            db.execute(
+                """INSERT INTO search_rules (id, data_json, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at""",
+                (rule_id, json.dumps(rule.data, ensure_ascii=False), updated),
+            )
+    done = f"{path}.uebernommen-{datetime.now():%Y%m%d-%H%M%S}"
+    os.replace(path, done)
+    summary = {
+        "applied": True,
+        "profile": profile is not None,
+        "sources": [source_id for source_id, _ in sources],
+        "rules": [rule_id for rule_id, _ in rules],
+        "file": done,
+    }
+    _LOGGER.info(
+        "Einrichtungsdatei übernommen: Suchprofil %s, Quellen %s, Regeln %s",
+        "ersetzt" if summary["profile"] else "unverändert",
+        ", ".join(summary["sources"]) or "keine", ", ".join(summary["rules"]) or "keine",
+    )
+    return summary
+
+_search_lock = threading.Lock()
+
+
+class SearchAlreadyRunning(RuntimeError):
+    """Ein Suchlauf ist im Gang; ein zweiter würde Anfragen doppelt stellen."""
+
+
+def perform_search_run(trigger: str = "manual") -> dict[str, Any]:
+    """Durchsucht alle unterstützten, aktivierten Quellen einmal und speichert die Stellen.
+
+    Genutzt vom Knopf in der Übersicht und vom täglichen Zeitplan. Es läuft
+    immer nur ein Lauf: Ein zweiter Aufruf wirft ``SearchAlreadyRunning``.
+    """
+    if not _search_lock.acquire(blocking=False):
+        raise SearchAlreadyRunning("Es läuft bereits ein Suchlauf")
+    try:
+        return _search_run(trigger)
+    finally:
+        _search_lock.release()
+
+
+def _search_run(trigger: str) -> dict[str, Any]:
     with connect() as db:
         profile_row = db.execute("SELECT data_json FROM profile WHERE id = 1").fetchone()
         profile = json.loads(profile_row["data_json"]) if profile_row else {}
@@ -639,20 +1053,23 @@ def run_enabled_search() -> dict[str, Any]:
         sources = db.execute(
             "SELECT * FROM job_sources WHERE enabled = 1 ORDER BY name COLLATE NOCASE"
         ).fetchall()
+        known_ids = {row["id"] for row in db.execute("SELECT id FROM jobs")}
 
     started = now_iso()
     with connect() as db:
         cursor = db.execute(
-            "INSERT INTO runs (started_at, status) VALUES (?, 'running')", (started,)
+            "INSERT INTO runs (started_at, status, note) VALUES (?, 'running', ?)",
+            (started, "Täglicher Suchlauf" if trigger == "schedule" else None),
         )
         run_id = cursor.lastrowid
 
     found_total = 0
     new_total = 0
+    new_ids: list[str] = []
     errors: list[str] = []
     supported_sources = [
         source for source in sources
-        if source["id"] == "karriere-nrw" and source["source_type"] == "api"
+        if source["id"] in SOURCE_ADAPTERS and source["source_type"] == "api"
     ]
     skipped_sources = [
         {"id": source["id"], "name": source["name"], "source_type": source["source_type"]}
@@ -660,57 +1077,76 @@ def run_enabled_search() -> dict[str, Any]:
         if source not in supported_sources
     ]
     for source in supported_sources:
-        source_id = source["id"]
         try:
-            queries = json.loads(source["query_json"])
-            if not queries:
-                queries = profile.get("roles", [])
             config = json.loads(source["config_json"])
-            location = config.get("location") or profile.get("location")
-            radius = config.get("radius_km", profile.get("radius_km", 50))
-            vacancies = search_vacancies(
-                terms=queries,
-                location=location,
-                radius_km=int(radius) if radius is not None else None,
-                limit=int(config.get("limit", 50)),
-            )
+            min_score = int(config.get("min_score", 0) or 0)
+            vacancies = SOURCE_ADAPTERS[source["id"]](source, profile, known_ids)
             now = now_iso()
             with connect() as db:
                 for vacancy in vacancies:
                     score, excluded = evaluate_vacancy(vacancy, profile, rules)
                     if excluded:
                         continue
-                    found_total += 1
                     exists = db.execute(
-                        "SELECT id FROM jobs WHERE id = ?", (vacancy["id"],)
+                        "SELECT id, imported_score FROM jobs WHERE id = ?", (vacancy["id"],)
                     ).fetchone()
+                    duplicate = None
+                    if exists is None and vacancy.get("url"):
+                        # Dieselbe Anzeige unter anderer ID, z. B. aus dem bisherigen
+                        # Jobradar übernommen: diesen Eintrag behalten, keinen zweiten anlegen.
+                        duplicate = db.execute(
+                            "SELECT id FROM jobs WHERE url = ? LIMIT 1", (vacancy["url"],)
+                        ).fetchone()
+                    if duplicate is not None or (exists is not None and exists["imported_score"] is not None):
+                        found_total += 1
+                        db.execute(
+                            "UPDATE jobs SET last_seen_at=? WHERE id=?",
+                            (now, (duplicate or exists)["id"]),
+                        )
+                        continue
                     if exists is None:
+                        if score < min_score:
+                            continue
+                        found_total += 1
                         new_total += 1
+                        new_ids.append(vacancy["id"])
+                        known_ids.add(vacancy["id"])
                         db.execute(
                             """INSERT INTO jobs
-                            (id,title,company,location,url,source,description,score,base_score,status,notes,
+                            (id,title,company,location,url,source,description,salary_min,salary_max,
+                             remote_type,score,base_score,status,notes,
                              published_at,first_seen_at,last_seen_at,created_at,updated_at,raw_json)
-                            VALUES (?,?,?,?,?,?,?,?,?,'neu','',?,?,?,?,?,?)""",
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'neu','',?,?,?,?,?,?)""",
                             (
-                                vacancy["id"], vacancy["title"], vacancy["company"],
-                                vacancy["location"], vacancy["url"], vacancy["source"],
-                                vacancy["description"], score, score, vacancy["published_at"], now, now,
+                                vacancy["id"], vacancy["title"], vacancy.get("company"),
+                                vacancy.get("location"), vacancy.get("url"), vacancy.get("source"),
+                                vacancy.get("description"), vacancy.get("salary_min"),
+                                vacancy.get("salary_max"), vacancy.get("remote_type"),
+                                score, score, vacancy.get("published_at"), now, now,
                                 now, now, json.dumps(vacancy.get("raw", {}), ensure_ascii=False),
                             ),
                         )
                     else:
-                        db.execute(
-                            """UPDATE jobs SET title=?,company=?,location=?,url=?,source=?,description=?,
-                            base_score=?,score=CASE WHEN status IN ('gemerkt','verworfen') THEN score ELSE ? END,
-                            published_at=?,last_seen_at=?,updated_at=?,raw_json=? WHERE id=?""",
-                            (
-                                vacancy["title"], vacancy["company"], vacancy["location"],
-                                vacancy["url"], vacancy["source"], vacancy["description"],
-                                score, score, vacancy["published_at"], now, now,
-                                json.dumps(vacancy.get("raw", {}), ensure_ascii=False), vacancy["id"],
-                            ),
-                        )
-        except Exception as exc:
+                        found_total += 1
+                        # Ein Treffer ohne Details (schon bekannt, daher nicht erneut abgefragt)
+                        # darf die gespeicherte Beschreibung nicht löschen, die Punkte nicht senken.
+                        if vacancy.get("description"):
+                            db.execute(
+                                """UPDATE jobs SET title=?,company=?,location=?,url=?,source=?,description=?,
+                                base_score=?,score=CASE WHEN status IN ('gemerkt','verworfen') THEN score ELSE ? END,
+                                published_at=?,last_seen_at=?,updated_at=?,raw_json=? WHERE id=?""",
+                                (
+                                    vacancy["title"], vacancy.get("company"), vacancy.get("location"),
+                                    vacancy.get("url"), vacancy.get("source"), vacancy["description"],
+                                    score, score, vacancy.get("published_at"), now, now,
+                                    json.dumps(vacancy.get("raw", {}), ensure_ascii=False), vacancy["id"],
+                                ),
+                            )
+                        else:
+                            db.execute(
+                                "UPDATE jobs SET last_seen_at=? WHERE id=?", (now, vacancy["id"])
+                            )
+        except Exception as exc:  # eine Quelle mit Fehler hält die anderen nicht auf
             errors.append(f"{source['name']}: {exc}")
 
     with connect() as db:
@@ -720,8 +1156,36 @@ def run_enabled_search() -> dict[str, Any]:
     error_summary = "; ".join(errors)[:2000] if errors else None
     with connect() as db:
         db.execute(
-            "UPDATE runs SET finished_at=?,status=?,jobs_found=?,jobs_new=?,error_summary=? WHERE id=?",
-            (now_iso(), status, found_total, new_total, error_summary, run_id),
+            "UPDATE runs SET finished_at=?,status=?,jobs_found=?,jobs_new=?,error_summary=?,sources=? WHERE id=?",
+            (
+                now_iso(), status, found_total, new_total, error_summary,
+                ", ".join(source["name"] for source in supported_sources) or None, run_id,
+            ),
         )
         row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-    return {"run": dict(row), "sources_checked": len(supported_sources), "sources_skipped": skipped_sources, "errors": errors}
+        new_jobs = []
+        if new_ids:
+            marks = ",".join("?" for _ in new_ids)
+            new_jobs = [
+                dict(job) for job in db.execute(
+                    f"SELECT id,title,company,location,score FROM jobs WHERE id IN ({marks}) "
+                    "ORDER BY score DESC, title COLLATE NOCASE",
+                    new_ids,
+                )
+            ]
+    return {
+        "run": dict(row),
+        "sources_checked": len(supported_sources),
+        "sources_skipped": skipped_sources,
+        "errors": errors,
+        "new_jobs": new_jobs,
+    }
+
+
+@app.post("/api/search/run", status_code=200)
+def run_enabled_search() -> dict[str, Any]:
+    """Fragt die unterstützten öffentlichen Quellen ab, speichert die vereinheitlichten Stellen."""
+    try:
+        return perform_search_run("manual")
+    except SearchAlreadyRunning as err:
+        raise HTTPException(status_code=409, detail=str(err)) from err

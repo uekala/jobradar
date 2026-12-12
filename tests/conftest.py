@@ -32,6 +32,11 @@ def days_ago(days: int) -> str:
     return (date.today() - timedelta(days=days)).isoformat()
 
 
+# Bewerbungsfrist der Test-Anzeigen von bund.de: immer in der Zukunft, sonst
+# fallen die Anzeigen als abgelaufen aus der Liste, sobald das Datum vorbei ist.
+BUND_DEADLINE = date.today() + timedelta(days=30)
+
+
 def job(
     refnr: str, title: str, employer: str, place: str, lat: float, lon: float, **extra: Any
 ) -> dict:
@@ -126,7 +131,7 @@ def bund_item(nr: int, title: str, employer: str, place: str, **extra: Any) -> d
         "employer": employer,
         "place": place,
         "published": extra.get("published", days_ago(1)),
-        "deadline": extra.get("deadline", "30.11.2026 23:59"),
+        "deadline": extra.get("deadline", BUND_DEADLINE.strftime("%d.%m.%Y 23:59")),
     }
 
 
