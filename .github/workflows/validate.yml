@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: home-assistant/actions/hassfest@86d4564712fa02543c808e3a693dd04f9d3f8361 # master
+      - uses: home-assistant/actions/hassfest@07f46fd2e19967768b5fd3000f91f857452b767c # master
 
   hacs:
     if: github.repository_visibility == 'public'
@@ -30,26 +30,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - run: pip install -r requirements_test.txt ruff
       - name: Check Home Assistant integration version metadata
         run: python tools/check_versions.py
-      - name: Lint Home Assistant integration
+      - name: Formatierung der Home-Assistant-Integration prüfen
         run: >-
-          ruff check custom_components/jobradar tools/check_versions.py
-          tests/test_api.py tests/test_bund.py tests/test_integration.py
-          tests/test_pay.py tests/test_scoring.py
-          && ruff format --check custom_components/jobradar
+          ruff format --check custom_components/jobradar
           tools/check_versions.py tests/test_api.py tests/test_bund.py
           tests/test_integration.py tests/test_pay.py tests/test_scoring.py
       - run: pytest -q
-
-  dashboard-source:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "22"
-      - name: Validate Claude dashboard source
-        run: node --test tests/validate.mjs

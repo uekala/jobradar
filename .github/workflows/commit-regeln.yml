@@ -1,0 +1,39 @@
+name: Commit-Regeln
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Autor und Commit-Texte prüfen
+        env:
+          VORHER: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          NACHHER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -eu
+          if [ -z "${VORHER}" ] || ! git cat-file -e "${VORHER}^{commit}" 2>/dev/null || [ "${VORHER}" = "0000000000000000000000000000000000000000" ]; then
+            bereich="${NACHHER}~1..${NACHHER}"
+          else
+            bereich="${VORHER}..${NACHHER}"
+          fi
+          fehler=0
+          for c in $(git rev-list "$bereich"); do
+            mail=$(git log -1 --format=%ae "$c")
+            case "$mail" in
+              264241592+uekala@users.noreply.github.com|49699333+dependabot[bot]@users.noreply.github.com) ;;
+              *) echo "::error::$c: Autor $mail ist nicht erlaubt"; fehler=1 ;;
+            esac
+            if git log -1 --format=%B "$c" | grep -qiE '^(co-authored-by|[a-z-]*-session):'; then
+              echo "::error::$c: Commit-Text enthält eine Co-Author- oder Session-Zeile"; fehler=1
+            fi
+          done
+          exit $fehler

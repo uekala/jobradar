@@ -71,18 +71,21 @@ def evaluate_vacancy_detailed(
         data = rule.get("data", rule)
         if rule.get("enabled") is False or data.get("enabled") is False:
             continue
-        matches = [term for term in _terms(data.get("terms")) if term.casefold() in haystack]
+        # scope "title": nur im Titel suchen, z. B. für „Junior“ oder „Praktikum“, die in
+        # Beschreibungen guter Stellen oft nebenbei vorkommen.
+        text = _text(vacancy.get("title")) if data.get("scope") == "title" else haystack
+        matches = [term for term in _terms(data.get("terms")) if term.casefold() in text]
         if not matches:
             continue
         category = data.get("category", "positive")
         if category == "exclude":
-            return {"score": 0, "excluded": True, "base_score": 0, "breakdown": breakdown + [{"label": "Ausschlussregel", "points": 0, "detail": ", ".join(matches)}]}
+            return {"score": 0, "excluded": True, "base_score": 0, "breakdown": [*breakdown, {"label": "Ausschlussregel", "points": 0, "detail": ", ".join(matches)}]}
         weight = max(-100, min(100, int(data.get("weight", 0) or 0)))
         points = abs(weight) if category == "positive" else -abs(weight)
         score += points
         breakdown.append({"label": str(data.get("name") or rule.get("id") or "Bewertungsregel"), "points": points, "detail": f"{category}: {', '.join(matches)}"})
 
-    base_score = max(0, min(100, int(round(score))))
+    base_score = max(0, min(100, round(score)))
     return {"score": base_score, "base_score": base_score, "excluded": False, "breakdown": breakdown}
 
 

@@ -33,7 +33,7 @@ from custom_components.jobradar.const import (
     EVENT_NEW_JOB,
 )
 
-from .conftest import bund_item, days_ago, job
+from .conftest import BUND_DEADLINE, bund_item, days_ago, job
 
 BASE = {
     CONF_LOCATION: "Krefeld",
@@ -294,7 +294,7 @@ async def test_bund_de_postings(hass, jobboerse, pushes, freezer) -> None:
     assert all("city_zipcode" not in c for c in jobboerse.bund_calls[4:])
     listed = {s["titel"]: s for s in _state(hass, "matching_jobs").attributes["stellen"]}
     bund = listed["IT-Systemadministrator (m/w/d) VMware"]
-    assert bund["quelle"] == "bund.de" and bund["bewerbungsfrist"] == "2026-11-30"
+    assert bund["quelle"] == "bund.de" and bund["bewerbungsfrist"] == BUND_DEADLINE.isoformat()
     assert bund["entfernung_km"] is not None and bund["entfernung_km"] < 5
     assert "IT-Administrator (m/w/d) Rechenzentrum" not in listed
     assert bund["url"].startswith("https://www.service.bund.de/")
@@ -315,7 +315,9 @@ async def test_bund_de_postings(hass, jobboerse, pushes, freezer) -> None:
     await hass.async_block_till_done(wait_background_tasks=True)
     assert [p.data["title"] for p in pushes] == ["Linux-Administrator (m/w/d)"]
     message = pushes[0].data["message"]
-    assert "Bewerbung bis 30.11.2026" in message and message.endswith("Quelle: bund.de.")
+    assert f"Bewerbung bis {BUND_DEADLINE:%d.%m.%Y}" in message and message.endswith(
+        "Quelle: bund.de."
+    )
     assert pushes[0].data["data"]["url"].endswith("/6683800.html")
 
 

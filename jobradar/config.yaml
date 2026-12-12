@@ -1,5 +1,5 @@
 name: Jobradar
-version: "0.4.0"
+version: "0.9.2"
 slug: jobradar
 description: "Eigenständiger, lokaler Jobradar für Home Assistant Green"
 url: https://github.com/uekala/jobradar
@@ -8,12 +8,21 @@ arch:
 startup: application
 boot: auto
 init: false
-# Home Assistant stops the app while it backs up /data, so the SQLite file
-# in the backup is always consistent.
+# Home Assistant stoppt die App, während es /data sichert, deshalb ist die
+# SQLite-Datei im Backup immer konsistent.
 backup: cold
 ingress: true
 ingress_port: 8099
 panel_icon: mdi:briefcase-search
 panel_title: Jobradar
-options: {}
-schema: {}
+# Der tägliche Suchlauf meldet neue Stellen über einen Notify-Dienst an
+# Home Assistant, deshalb braucht die App Zugriff auf die Home-Assistant-API.
+homeassistant_api: true
+options:
+  search_time: "06:30"
+  notify_service: ""
+  notify_min_score: 70
+schema:
+  search_time: "match(^(|([01][0-9]|2[0-3]):[0-5][0-9])$)"
+  notify_service: "str?"
+  notify_min_score: "int(0,100)"
