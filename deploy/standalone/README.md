@@ -61,7 +61,9 @@ Umgebungsvariablen auch in `data/options.json` setzen (`search_time`, `notify_se
 gesetzte Umgebungsvariablen haben Vorrang.
 
 `/api/health` antwortet ohne Anmeldung, damit Container-Prüfung und Überwachung ohne Passwort auskommen. Die
-Adresse verrät nur, ob der Dienst läuft.
+Adresse verrät nur, ob der Dienst läuft. Das Image prüft sie seit 0.9.2 selbst (`HEALTHCHECK` alle 60 Sekunden,
+nach drei Fehlschlägen „unhealthy“); in der Compose-Datei und in der Unraid-Vorlage ist dafür nichts einzutragen.
+`docker inspect -f '{{.State.Health.Status}}' jobradar` zeigt den Zustand.
 
 ## Einrichtungsdatei
 

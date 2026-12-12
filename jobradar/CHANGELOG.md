@@ -1,5 +1,9 @@
 # Änderungen der Jobradar-App
 
+## 0.9.2
+
+- Das Image bringt eine Container-Prüfung mit (`HEALTHCHECK` auf `/api/health`, alle 60 Sekunden). Docker und Unraid zeigen den Container damit als „healthy“ oder „unhealthy“; als Home-Assistant-App startet der Watchdog sie neu, wenn die Prüfung dreimal hintereinander scheitert. Der gleichlautende Eintrag in `deploy/standalone/docker-compose.yml` entfällt.
+
 ## 0.9.1
 
 - Behoben: Stellen, deren ID einen Schrägstrich enthält (manche Referenznummern der Arbeitsagentur, z. B. `13319-905225/1_7948CS-S`), ließen sich nicht öffnen, merken oder verwerfen. Die Handy-App meldete „Not Found“. Die Schnittstellen für Stellen, Regeln und Quellen nehmen die ID jetzt auch mit Schrägstrich an.
