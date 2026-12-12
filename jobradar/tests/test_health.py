@@ -50,7 +50,7 @@ def test_database_schema_and_version(tmp_path):
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()
     assert {"schema_meta", "jobs", "runs", "profile", "search_rules"} <= tables
-    assert version["value"] == "4"
+    assert version["value"] == "5"
     assert "job_sources" in tables
     assert "base_score" in {row["name"] for row in connect(str(db_file)).execute("PRAGMA table_info(jobs)")}
 
@@ -255,7 +255,7 @@ def test_existing_version_one_database_is_upgraded_without_data_loss(tmp_path):
         sources = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='job_sources'").fetchone()
     assert job["title"] == "Vorhandene Stelle"
     assert job["status"] == "gemerkt"
-    assert version["value"] == "4"
+    assert version["value"] == "5"
     assert sources is not None
 
 
@@ -319,7 +319,7 @@ def test_existing_version_two_database_adds_base_score_without_data_loss(tmp_pat
     assert job["score"] == 74
     assert job["base_score"] == 74
     assert job["status"] == "gemerkt"
-    assert version["value"] == "4"
+    assert version["value"] == "5"
 
 
 def test_rule_can_be_deleted_and_unknown_rule_returns_404(tmp_path, monkeypatch):
@@ -433,5 +433,27 @@ def test_job_detail_includes_explainable_score_breakdown(tmp_path, monkeypatch):
             "Öffentlicher Dienst",
         ]
         assert sum(item["points"] for item in result["score_breakdown"]) == 72
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_job_id_with_slash_can_be_read_and_changed(tmp_path, monkeypatch):
+    # Referenznummern der Arbeitsagentur enthalten teils einen Schrägstrich,
+    # z. B. 13319-905225/1_7948CS-S; die Handy-App schickt ihn als %2F.
+    client, _ = client_for(tmp_path, monkeypatch)
+    try:
+        client.get("/api/health")
+        job_id = "arbeitsagentur:13319-905225/1_7948CS-S"
+        with connect() as db:
+            db.execute(
+                "INSERT INTO jobs (id, title, status, first_seen_at, last_seen_at, created_at, updated_at)"
+                " VALUES (?, 'Admin', 'neu', '2026-12-10', '2026-12-10', '2026-12-10', '2026-12-10')",
+                (job_id,),
+            )
+        path = "/api/jobs/arbeitsagentur%3A13319-905225%2F1_7948CS-S"
+        assert client.get(path).json()["id"] == job_id
+        response = client.patch(path, json={"status": "gemerkt"})
+        assert response.status_code == 200
+        assert response.json()["status"] == "gemerkt"
     finally:
         client.__exit__(None, None, None)

@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 
 DEFAULT_DB_PATH = "/data/jobradar.db"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def database_path() -> str:
@@ -161,8 +161,16 @@ def initialize_database(db_path: str | None = None) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_job_status_events_job ON job_status_events(job_id, at);
 
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT
+            );
+
             INSERT INTO schema_meta(key, value)
-            VALUES ('schema_version', '4')
+            VALUES ('schema_version', '5')
             ON CONFLICT(key) DO UPDATE SET value = excluded.value;
             """
         )

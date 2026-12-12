@@ -15,6 +15,7 @@ Image: `ghcr.io/uekala/jobradar` (amd64 und arm64), Tags `latest` und die Versio
 | Einstellungen | Seite „Konfiguration“ der App | Umgebungsvariablen |
 | Tipp auf eine Meldung | öffnet Jobradar in Home Assistant | öffnet keine Seite |
 | Sicherung | Teil der Home-Assistant-Backups | Ordner `data` selbst sichern |
+| Handy-App | nicht möglich (nur Ingress) | Einrichtung → Handy-App → „Handy koppeln“ |
 
 ## Einrichten
 
@@ -60,7 +61,9 @@ Umgebungsvariablen auch in `data/options.json` setzen (`search_time`, `notify_se
 gesetzte Umgebungsvariablen haben Vorrang.
 
 `/api/health` antwortet ohne Anmeldung, damit Container-Prüfung und Überwachung ohne Passwort auskommen. Die
-Adresse verrät nur, ob der Dienst läuft.
+Adresse verrät nur, ob der Dienst läuft. Das Image prüft sie seit 0.9.2 selbst (`HEALTHCHECK` alle 60 Sekunden,
+nach drei Fehlschlägen „unhealthy“); in der Compose-Datei und in der Unraid-Vorlage ist dafür nichts einzutragen.
+`docker inspect -f '{{.State.Health.Status}}' jobradar` zeigt den Zustand.
 
 ## Einrichtungsdatei
 
@@ -105,6 +108,14 @@ lässt eine Regel nur im Titel suchen.
 | `arbeitsagentur` | Jobbörse der Bundesagentur für Arbeit | Umkreis und, wenn im Profil gewählt, bundesweit Homeoffice |
 | `karriere-nrw` | Karriere.NRW, öffentlicher Dienst in NRW | Open-Data-Schnittstelle |
 | `bund` | service.bund.de, Bund, Länder und Kommunen | liest den angebotenen RSS-Feed, 30 Sekunden Pause je Suchbegriff. Die robots.txt der Seite schließt den Suchpfad für automatische Abrufe aus; die Quelle deshalb nur bewusst einschalten |
+
+## Handy-App
+
+Die Android-App aus [mobile/app](../../mobile/app/README.md) koppelt sich per QR-Code: in der Weboberfläche unter
+Einrichtung → Handy-App „Handy koppeln“ wählen, die Adresse eintragen, unter der das Handy den Server erreicht
+(unterwegs die Adresse im eigenen VPN), und den Code in der App scannen. Jedes Handy bekommt ein eigenes Token;
+gespeichert wird nur dessen Hash. „Entfernen“ in der Geräteliste entzieht es. Der Port bleibt wie bisher im
+Heimnetz oder VPN und wird nicht am Router freigegeben.
 
 ## Umzug von der Home-Assistant-App
 
