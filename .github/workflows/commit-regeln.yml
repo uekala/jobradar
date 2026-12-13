@@ -29,7 +29,7 @@ jobs:
           for c in $(git rev-list "$bereich"); do
             mail=$(git log -1 --format=%ae "$c")
             case "$mail" in
-              264241592+uekala@users.noreply.github.com|49699333+dependabot[bot]@users.noreply.github.com) ;;
+              264241592+uekala@users.noreply.github.com|'49699333+dependabot[bot]@users.noreply.github.com') ;;
               *) echo "::error::$c: Autor $mail ist nicht erlaubt"; fehler=1 ;;
             esac
             if git log -1 --format=%B "$c" | grep -qiE '^(co-authored-by|[a-z-]*-session):'; then
