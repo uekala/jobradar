@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -43,8 +44,11 @@ from .pairing import (
     redeem_pairing_secret,
 )
 from .scoring import evaluate_vacancy, evaluate_vacancy_detailed
+from .sources.adzuna import search_vacancies as search_adzuna
 from .sources.arbeitsagentur import search_vacancies as search_arbeitsagentur
 from .sources.karriere_nrw import search_vacancies
+from .sources.personio import company_host
+from .sources.personio import search_vacancies as search_personio
 
 JobStatus = Literal["neu", "gemerkt", "beworben", "absage", "verworfen"]
 
@@ -152,7 +156,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.9.3",
+    version="0.10.0",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -819,6 +823,55 @@ class SourceUpdate(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+# Zugangsdaten in der Konfiguration einer Quelle verlassen den Dienst nie: Die API zeigt sie als
+# MASKED_SECRET, und wer diesen Wert zurückschickt, behält den gespeicherten.
+SECRET_CONFIG_KEYS = ("app_key",)
+MASKED_SECRET = "***"
+
+
+def _masked_config(config: dict[str, Any]) -> dict[str, Any]:
+    return {key: MASKED_SECRET if key in SECRET_CONFIG_KEYS and value else value for key, value in config.items()}
+
+
+def _with_stored_secrets(db: Any, source_id: str, config: dict[str, Any]) -> dict[str, Any]:
+    masked = [key for key in SECRET_CONFIG_KEYS if config.get(key) == MASKED_SECRET]
+    if not masked:
+        return config
+    row = db.execute("SELECT config_json FROM job_sources WHERE id = ?", (source_id,)).fetchone()
+    stored = json.loads(row["config_json"]) if row else {}
+    merged = {key: value for key, value in config.items() if key not in masked}
+    merged.update({key: stored[key] for key in masked if stored.get(key)})
+    return merged
+
+
+def _check_source(source_id: str, payload: SourceUpdate, config: dict[str, Any]) -> None:
+    """Eingaben prüfen, die sonst erst beim nächsten Suchlauf auffallen würden."""
+    if payload.source_type != "api":
+        return
+    if source_id == "adzuna" and payload.enabled and not (_option(config, "app_id") and _option(config, "app_key")):
+        raise HTTPException(status_code=400, detail="Für Adzuna fehlen App-ID und App-Key (kostenlos auf developer.adzuna.com)")
+    if source_id == "personio":
+        companies = _companies(config)
+        if payload.enabled and not companies:
+            raise HTTPException(status_code=400, detail="Für Personio fehlt mindestens eine Firma")
+        if len(companies) > 50:
+            raise HTTPException(status_code=400, detail="Höchstens 50 Firmen")
+        for company in companies:
+            try:
+                company_host(company)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+def _option(config: dict[str, Any], key: str) -> str:
+    return str(config.get(key) or "").strip()
+
+
+def _companies(config: dict[str, Any]) -> list[str]:
+    value = config.get("companies")
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
+
+
 @app.get("/api/sources")
 def list_sources() -> dict[str, Any]:
     with connect() as db:
@@ -836,7 +889,7 @@ def list_sources() -> dict[str, Any]:
                 # Abgefragt wird nur, wofür es einen Adapter gibt; alles andere ist eine Merkliste.
                 "searchable": row["id"] in SOURCE_ADAPTERS and row["source_type"] == "api",
                 "queries": json.loads(row["query_json"]),
-                "config": json.loads(row["config_json"]),
+                "config": _masked_config(json.loads(row["config_json"])),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
@@ -858,7 +911,7 @@ def _upsert_source(db: Any, source_id: str, payload: SourceUpdate, updated: str)
         (
             source_id, payload.name, payload.source_type, payload.base_url,
             int(payload.enabled), json.dumps(payload.queries, ensure_ascii=False),
-            json.dumps(payload.config, ensure_ascii=False), updated, updated,
+            json.dumps(_with_stored_secrets(db, source_id, payload.config), ensure_ascii=False), updated, updated,
         ),
     )
 
@@ -869,10 +922,12 @@ def save_source(source_id: str, payload: SourceUpdate) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Ungültige Quellen-ID")
     updated = now_iso()
     with connect() as db:
+        _check_source(source_id, payload, _with_stored_secrets(db, source_id, payload.config))
         _upsert_source(db, source_id, payload, updated)
     return {
         "id": source_id,
         **payload.model_dump(),
+        "config": _masked_config(payload.config),
         "updated_at": updated,
     }
 
@@ -932,11 +987,76 @@ def _search_arbeitsagentur(source: Any, profile: dict[str, Any], known_ids: set[
     )
 
 
+def _search_adzuna(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
+    settings = _source_settings(source, profile)
+    config = settings["config"]
+    return search_adzuna(
+        terms=settings["queries"],
+        app_id=_option(config, "app_id"),
+        app_key=_option(config, "app_key"),
+        location=settings["location"],
+        radius_km=settings["radius_km"],
+        days=int(config.get("days", 7)),
+        limit=int(config.get("limit", 150)),
+    )
+
+
+def _search_personio(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
+    settings = _source_settings(source, profile)
+    return search_personio(
+        terms=settings["queries"],
+        companies=_companies(settings["config"]),
+        limit=int(settings["config"].get("limit", 150)),
+    )
+
+
 # Quellen mit funktionierendem Adapter. Andere aktivierte Quellen gelten als übersprungen.
 SOURCE_ADAPTERS: dict[str, Any] = {
     "karriere-nrw": _search_karriere_nrw,
     "arbeitsagentur": _search_arbeitsagentur,
+    "personio": _search_personio,
+    "adzuna": _search_adzuna,
 }
+
+# Diese Quellen zeigen oft Anzeigen, die es auch bei den anderen gibt. Dort zählt deshalb zusätzlich
+# zur Adresse, ob Titel, Arbeitgeber und Ort übereinstimmen. Adzuna sammelt fremde Anzeigen und
+# kommt als letzte an die Reihe, damit das Original mit voller Beschreibung gewinnt.
+OVERLAPPING_PREFIXES = ("adzuna:", "personio:")
+SEARCHED_LAST = ("adzuna",)
+
+_GENDER = re.compile(r"\((?:[mwdfxgn]|div|all genders?)(?:\s*[/|,*]\s*(?:[mwdfxgn]|div))*\)", re.IGNORECASE)
+_LEGAL_FORM = re.compile(r"\b(?:gmbh|mbh|ag|se|kg|kgaa|ohg|ug|e\.?\s?v|co|und|haftungsbeschränkt)\b\.?", re.IGNORECASE)
+
+
+def _posting_key(title: Any, company: Any) -> tuple[str, str] | None:
+    """Titel und Arbeitgeber ohne Geschlechtsangabe, Rechtsform und Satzzeichen."""
+    def words(text: str) -> str:
+        return " ".join(re.sub(r"[^\w]+", " ", text.casefold()).split())
+    key = words(_GENDER.sub(" ", str(title or ""))), words(_LEGAL_FORM.sub(" ", str(company or "")))
+    return key if all(key) else None
+
+
+def _same_place(first: Any, second: Any) -> bool:
+    """„Krefeld“ und „Krefeld, Nordrhein-Westfalen“ gelten als gleich; fehlt ein Ort, auch."""
+    def city(text: Any) -> str:
+        return re.split(r"[,(/]", str(text or "").casefold())[0].strip()
+    return not city(first) or not city(second) or city(first) == city(second)
+
+
+def _known_posting(db: Any, vacancy: dict[str, Any]) -> Any:
+    """Dieselbe Stelle aus einer anderen Quelle, falls eine der beiden Quellen sich überschneidet."""
+    key = _posting_key(vacancy.get("title"), vacancy.get("company"))
+    if key is None:
+        return None
+    prefix = vacancy["id"].split(":", 1)[0] + ":"
+    for row in db.execute("SELECT id, title, company, location FROM jobs"):
+        if row["id"].startswith(prefix):
+            continue
+        if not vacancy["id"].startswith(OVERLAPPING_PREFIXES) and not row["id"].startswith(OVERLAPPING_PREFIXES):
+            continue
+        if _posting_key(row["title"], row["company"]) == key and _same_place(row["location"], vacancy.get("location")):
+            return row
+    return None
 
 
 # Quellen, die es nicht mehr gibt: ID -> Grund für das Protokoll
@@ -1097,6 +1217,7 @@ def _search_run(trigger: str) -> dict[str, Any]:
         source for source in sources
         if source["id"] in SOURCE_ADAPTERS and source["source_type"] == "api"
     ]
+    supported_sources.sort(key=lambda source: source["id"] in SEARCHED_LAST)
     skipped_sources = [
         {"id": source["id"], "name": source["name"], "source_type": source["source_type"]}
         for source in sources
@@ -1107,6 +1228,7 @@ def _search_run(trigger: str) -> dict[str, Any]:
             config = json.loads(source["config_json"])
             min_score = int(config.get("min_score", 0) or 0)
             vacancies = SOURCE_ADAPTERS[source["id"]](source, profile, known_ids)
+            errors.extend(f"{source['name']}: {warning}" for warning in getattr(vacancies, "warnings", []))
             now = now_iso()
             with connect() as db:
                 for vacancy in vacancies:
@@ -1123,6 +1245,8 @@ def _search_run(trigger: str) -> dict[str, Any]:
                         duplicate = db.execute(
                             "SELECT id FROM jobs WHERE url = ? LIMIT 1", (vacancy["url"],)
                         ).fetchone()
+                    if exists is None and duplicate is None:
+                        duplicate = _known_posting(db, vacancy)
                     if duplicate is not None or (exists is not None and exists["imported_score"] is not None):
                         found_total += 1
                         db.execute(

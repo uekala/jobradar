@@ -391,7 +391,7 @@ def test_sources_tell_whether_the_search_queries_them(tmp_path, monkeypatch):
         searchable = {item["id"]: item["searchable"] for item in listed["items"]}
         # Abgefragt wird nur, wofür es einen Adapter gibt und was als API angelegt ist.
         assert searchable == {"arbeitsagentur": True, "karriere-nrw": False, "stepstone": False}
-        assert listed["supported"] == ["arbeitsagentur", "karriere-nrw"]
+        assert listed["supported"] == ["adzuna", "arbeitsagentur", "karriere-nrw", "personio"]
         page = client.get("/").text
         assert "wird nicht automatisch abgefragt" in page
         assert "+ Eigene Quelle" in page

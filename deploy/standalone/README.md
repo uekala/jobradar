@@ -105,6 +105,8 @@ lässt eine Regel nur im Titel suchen.
 |---|---|---|
 | `arbeitsagentur` | Jobbörse der Bundesagentur für Arbeit | Umkreis und, wenn im Profil gewählt, bundesweit Homeoffice |
 | `karriere-nrw` | Karriere.NRW, öffentlicher Dienst in NRW | Open-Data-Schnittstelle |
+| `adzuna` | Adzuna, Stellen aus vielen Börsen | braucht `app_id` und `app_key` von [developer.adzuna.com](https://developer.adzuna.com/) in `config`; nur Ausschnitt der Beschreibung |
+| `personio` | Karriereseiten einzelner Firmen bei Personio | Firmen als Liste `companies` in `config`, etwa `["firma"]` für firma.jobs.personio.de; ohne Umkreis |
 
 ## Handy-App
 
