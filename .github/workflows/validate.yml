@@ -37,6 +37,6 @@ jobs:
       - name: Formatierung der Home-Assistant-Integration prüfen
         run: >-
           ruff format --check custom_components/jobradar
-          tools/check_versions.py tests/test_api.py tests/test_bund.py
+          tools/check_versions.py tests/test_api.py
           tests/test_integration.py tests/test_pay.py tests/test_scoring.py
       - run: pytest -q

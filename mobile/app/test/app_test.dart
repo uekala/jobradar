@@ -144,7 +144,7 @@ class FakeApi implements JobradarApi {
   @override
   Future<Json> sources() async => <String, dynamic>{
     'items': sourceItems,
-    'supported': ['arbeitsagentur', 'bund', 'karriere-nrw'],
+    'supported': ['arbeitsagentur', 'karriere-nrw'],
   };
 
   @override

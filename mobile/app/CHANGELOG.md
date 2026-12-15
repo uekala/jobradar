@@ -1,5 +1,9 @@
 # Änderungen der Handy-App
 
+## 1.0.1
+
+- service.bund.de steht nicht mehr zur Auswahl; die Seite bietet keinen RSS-Feed mehr an.
+
 ## 1.0.0
 
 - Erste Fassung für Android. Die App koppelt sich per QR-Code mit dem eigenständigen Jobradar (ab Version 0.9.0, Einrichtung → Handy-App) und bekommt ein eigenes Token; das Passwort der Oberfläche steht nie auf dem Handy.

@@ -44,7 +44,6 @@ from .pairing import (
 )
 from .scoring import evaluate_vacancy, evaluate_vacancy_detailed
 from .sources.arbeitsagentur import search_vacancies as search_arbeitsagentur
-from .sources.bund import search_vacancies as search_bund
 from .sources.karriere_nrw import search_vacancies
 
 JobStatus = Literal["neu", "gemerkt", "beworben", "absage", "verworfen"]
@@ -118,6 +117,7 @@ async def backup_loop(stop: asyncio.Event, interval: float) -> None:
 async def lifespan(app: FastAPI):
     initialize_database()
     apply_setup_file()
+    retire_sources()
     if not os.environ.get("SUPERVISOR_TOKEN") and not web_password():
         _LOGGER.warning(
             "Eigenständiger Betrieb ohne JOBRADAR_WEB_PASSWORD: Die Oberfläche ist für jeden offen, der den Port erreicht"
@@ -152,7 +152,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.9.2",
+    version="0.9.3",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -932,22 +932,37 @@ def _search_arbeitsagentur(source: Any, profile: dict[str, Any], known_ids: set[
     )
 
 
-def _search_bund(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
-    settings = _source_settings(source, profile)
-    return search_bund(
-        terms=settings["queries"],
-        location=settings["location"],
-        radius_km=settings["radius_km"],
-        limit=int(settings["config"].get("limit", 150)),
-    )
-
-
 # Quellen mit funktionierendem Adapter. Andere aktivierte Quellen gelten als übersprungen.
 SOURCE_ADAPTERS: dict[str, Any] = {
     "karriere-nrw": _search_karriere_nrw,
     "arbeitsagentur": _search_arbeitsagentur,
-    "bund": _search_bund,
 }
+
+
+# Quellen, die es nicht mehr gibt: ID -> Grund für das Protokoll
+RETIRED_SOURCES = {
+    "bund": "service.bund.de bietet seit dem Neustart der Seite im Dezember 2026 keinen RSS-Feed mehr an",
+}
+
+
+def retire_sources() -> list[str]:
+    """Macht weggefallene Quellen beim Start zu ausgeschalteten Einträgen der Merkliste.
+
+    Ohne das würde jeder Suchlauf sie als „nicht abgefragt“ melden und nur teilweise gelingen.
+    Danach sind sie vom Typ „web“; wer sie als Merkliste wieder einschaltet, behält das.
+    """
+    retired = []
+    with connect() as db:
+        for source_id, reason in RETIRED_SOURCES.items():
+            cursor = db.execute(
+                """UPDATE job_sources SET enabled = 0, source_type = 'web', updated_at = ?
+                WHERE id = ? AND source_type = 'api'""",
+                (now_iso(), source_id),
+            )
+            if cursor.rowcount:
+                retired.append(source_id)
+                _LOGGER.warning("Quelle „%s“ ausgeschaltet: %s", source_id, reason)
+    return retired
 
 
 # ---------- Einrichtungsdatei ----------

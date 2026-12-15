@@ -16,7 +16,6 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from custom_components.jobradar.const import (
-    CONF_BUND,
     CONF_EXCLUDED_EMPLOYERS,
     CONF_LOCATION,
     CONF_MIN_GRADE,
@@ -32,8 +31,9 @@ from custom_components.jobradar.const import (
     DOMAIN,
     EVENT_NEW_JOB,
 )
+from custom_components.jobradar.scoring import Job
 
-from .conftest import BUND_DEADLINE, bund_item, days_ago, job
+from .conftest import days_ago, job
 
 BASE = {
     CONF_LOCATION: "Krefeld",
@@ -263,81 +263,6 @@ async def test_salary_reaches_older_stored_jobs(hass, jobboerse, pushes) -> None
     assert "10000-0000000022-S" not in listed
 
 
-async def test_bund_de_postings(hass, jobboerse, pushes, freezer) -> None:
-    jobboerse.bund.append(
-        bund_item(
-            6683770, "IT-Systemadministrator (m/w/d) VMware", "Bundesamt Muster", "47798 Krefeld"
-        )
-    )
-    # Dieselbe Stelle steht auch in der Jobbörse: nur einmal melden
-    jobboerse.bund.append(
-        bund_item(
-            6683771,
-            "Systemadministrator (m/w/d) Linux und VMware",
-            "Muster IT GmbH",
-            "40210 Düsseldorf",
-        )
-    )
-    # Weit weg und ohne Homeoffice: fällt bei der bundesweiten Suche heraus
-    jobboerse.bund.append(
-        bund_item(
-            6683772, "IT-Administrator (m/w/d) Rechenzentrum", "Bundesamt Fern", "10115 Berlin"
-        )
-    )
-    await _setup(hass)
-
-    # Probe: "PLZ Ort" (PLZ aus einem Jobbörsen-Treffer in Krefeld), "PLZ", "Ort", bundesweit
-    probe = [c.get("city_zipcode") for c in jobboerse.bund_calls[:4]]
-    assert probe == ["40210 Krefeld", "40210", "Krefeld", None]
-    assert jobboerse.bund_calls[0]["ambit_distance"] == "50"
-    # Kein Ortsfilter liefert etwas: bundesweit gesucht, selbst nach Entfernung gefiltert
-    assert all("city_zipcode" not in c for c in jobboerse.bund_calls[4:])
-    listed = {s["titel"]: s for s in _state(hass, "matching_jobs").attributes["stellen"]}
-    bund = listed["IT-Systemadministrator (m/w/d) VMware"]
-    assert bund["quelle"] == "bund.de" and bund["bewerbungsfrist"] == BUND_DEADLINE.isoformat()
-    assert bund["entfernung_km"] is not None and bund["entfernung_km"] < 5
-    assert "IT-Administrator (m/w/d) Rechenzentrum" not in listed
-    assert bund["url"].startswith("https://www.service.bund.de/")
-    titles = [s["titel"] for s in _state(hass, "matching_jobs").attributes["stellen"]]
-    assert titles.count("Systemadministrator (m/w/d) Linux und VMware") == 1
-
-    # bund.de wird höchstens alle zwei Stunden gefragt
-    calls = len(jobboerse.bund_calls)
-    pushes.clear()
-    jobboerse.bund.append(
-        bund_item(6683800, "Linux-Administrator (m/w/d)", "Landesamt Muster", "41460 Neuss")
-    )
-    await _next_run(hass)
-    assert len(jobboerse.bund_calls) == calls and pushes == []
-
-    freezer.tick(timedelta(hours=2, minutes=5))
-    async_fire_time_changed(hass)
-    await hass.async_block_till_done(wait_background_tasks=True)
-    assert [p.data["title"] for p in pushes] == ["Linux-Administrator (m/w/d)"]
-    message = pushes[0].data["message"]
-    assert f"Bewerbung bis {BUND_DEADLINE:%d.%m.%Y}" in message and message.endswith(
-        "Quelle: bund.de."
-    )
-    assert pushes[0].data["data"]["url"].endswith("/6683800.html")
-
-
-async def test_bund_de_location_filter_when_it_works(hass, jobboerse, pushes) -> None:
-    jobboerse.bund_location_works = True
-    jobboerse.bund.append(
-        bund_item(6683790, "Systemadministrator (m/w/d) Netze", "Landesamt Nah", "41460 Neuss")
-    )
-    await _setup(hass)
-    later = jobboerse.bund_calls[4:]
-    assert later and all(c.get("city_zipcode") == "40210 Krefeld" for c in later)
-    titles = [s["titel"] for s in _state(hass, "matching_jobs").attributes["stellen"]]
-    assert "Systemadministrator (m/w/d) Netze" in titles
-
-
-async def test_bund_de_can_be_switched_off(hass, jobboerse, pushes) -> None:
-    await _setup(hass, **{CONF_BUND: False})
-    assert jobboerse.bund_calls == []
-
-
 async def test_buttons_and_services(hass, jobboerse, pushes) -> None:
     await _setup(hass)
     await hass.services.async_call(
@@ -451,16 +376,22 @@ async def test_quiet_hours_hold_pushes_until_morning(hass, jobboerse, pushes, fr
 async def test_expired_postings_leave_the_list(hass, jobboerse, pushes, freezer) -> None:
     await hass.config.async_set_time_zone("Europe/Berlin")
     freezer.move_to("2026-11-04 10:00:00+01:00")
-    jobboerse.bund.append(
-        bund_item(
-            6683900,
-            "IT-Systemadministrator (m/w/d) Rechenzentrum",
-            "Landesamt Muster",
-            "47798 Krefeld",
-            deadline="04.11.2026 23:59",
-        )
+    # Einstellung aus der Zeit, als service.bund.de noch eine Quelle war: stört nicht
+    entry = await _setup(hass, include_bund=True)
+    # Eine damals gefundene Stelle bleibt bis zu ihrer Bewerbungsfrist
+    stored = Job(
+        refnr="bund-6683900",
+        title="IT-Systemadministrator (m/w/d) Rechenzentrum",
+        employer="Landesamt Muster",
+        place="Krefeld",
+        published="2026-11-03",
+        source="bund.de",
+        link="https://example.org/6683900.html",
+        deadline="2026-11-04",
+        score=90,
     )
-    await _setup(hass)
+    entry.runtime_data._jobs[stored.refnr] = stored
+    await _next_run(hass)
     titles = {s["titel"] for s in _state(hass, "matching_jobs").attributes["stellen"]}
     assert "IT-Systemadministrator (m/w/d) Rechenzentrum" in titles
     assert "Systemadministrator (m/w/d) Linux und VMware" in titles

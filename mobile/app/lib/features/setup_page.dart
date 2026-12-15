@@ -15,7 +15,6 @@ const appVersion = String.fromEnvironment(
 const knownSources = <String, String>{
   'arbeitsagentur': 'Arbeitsagentur',
   'karriere-nrw': 'Karriere.NRW',
-  'bund': 'service.bund.de',
 };
 
 /// Suchprofil, Quellen, Regeln und die Verbindung zum Server.

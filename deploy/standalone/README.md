@@ -87,9 +87,7 @@ sie liegen und schreibt den Grund ins Protokoll. Einen anderen Pfad setzt `JOBRA
      "base_url": "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service",
      "config": {"days": 7, "min_score": 50, "max_details": 40, "exclude_temp_agencies": true}},
     {"id": "karriere-nrw", "name": "Karriere.NRW", "source_type": "api",
-     "base_url": "https://api.karriere.nrw/v1.0/opennrw", "config": {"limit": 50}},
-    {"id": "bund", "name": "service.bund.de", "source_type": "api", "enabled": false,
-     "queries": ["Systemadministrator", "IT-Administrator"], "config": {"limit": 150}}
+     "base_url": "https://api.karriere.nrw/v1.0/opennrw", "config": {"limit": 50}}
   ],
   "regeln": [
     {"id": "ausschluss", "data": {"name": "Ausbildung und Praktika", "category": "exclude",
@@ -107,7 +105,6 @@ lässt eine Regel nur im Titel suchen.
 |---|---|---|
 | `arbeitsagentur` | Jobbörse der Bundesagentur für Arbeit | Umkreis und, wenn im Profil gewählt, bundesweit Homeoffice |
 | `karriere-nrw` | Karriere.NRW, öffentlicher Dienst in NRW | Open-Data-Schnittstelle |
-| `bund` | service.bund.de, Bund, Länder und Kommunen | liest den angebotenen RSS-Feed, 30 Sekunden Pause je Suchbegriff. Die robots.txt der Seite schließt den Suchpfad für automatische Abrufe aus; die Quelle deshalb nur bewusst einschalten |
 
 ## Handy-App
 

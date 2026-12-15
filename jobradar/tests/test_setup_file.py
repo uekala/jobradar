@@ -13,7 +13,7 @@ SETUP = {
         {"id": "arbeitsagentur", "name": "Arbeitsagentur", "source_type": "api",
          "base_url": "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service",
          "queries": ["Systemadministrator"], "config": {"days": 7}},
-        {"id": "bund", "name": "service.bund.de", "source_type": "api", "enabled": False},
+        {"id": "karriere-nrw", "name": "Karriere.NRW", "source_type": "api", "enabled": False},
     ],
     "regeln": [
         {"id": "abwerten", "data": {"name": "Abwerten", "category": "negative", "terms": ["Junior"],
@@ -35,7 +35,7 @@ def test_setup_file_is_applied_once_at_start(tmp_path, monkeypatch):
         assert client.get("/api/profile").json()["data"]["location"] == "Musterstadt"
         sources = {s["id"]: s for s in client.get("/api/sources").json()["items"]}
         assert sources["arbeitsagentur"]["enabled"] and sources["arbeitsagentur"]["queries"] == ["Systemadministrator"]
-        assert sources["bund"]["enabled"] is False
+        assert sources["karriere-nrw"]["enabled"] is False
         (rule,) = client.get("/api/rules").json()["items"]
         assert rule["id"] == "abwerten" and rule["data"]["scope"] == "title"
     assert not setup.exists()
@@ -57,7 +57,7 @@ def test_setup_file_keeps_other_sources_and_replaces_the_profile(tmp_path, monke
     with _client(tmp_path, monkeypatch) as client:
         assert client.get("/api/profile").json()["data"] == SETUP["profil"]
         ids = {s["id"] for s in client.get("/api/sources").json()["items"]}
-        assert ids == {"arbeitsagentur", "bund", "eigene"}
+        assert ids == {"arbeitsagentur", "karriere-nrw", "eigene"}
 
 
 def test_faulty_setup_file_changes_nothing(tmp_path, monkeypatch):

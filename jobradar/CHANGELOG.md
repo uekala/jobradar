@@ -1,5 +1,9 @@
 # Änderungen der Jobradar-App
 
+## 0.9.3
+
+- **service.bund.de entfernt.** Die Seite ist im Dezember 2026 neu gestartet und bietet den RSS-Feed, den Jobradar gelesen hat, nicht mehr an; jeder Suchlauf endete deshalb mit „HTTP 404“. Eine eingerichtete Quelle wird beim Start einmalig ausgeschaltet und steht danach mit Link in der Merkliste. Gespeicherte Stellen bleiben.
+
 ## 0.9.2
 
 - Das Image bringt eine Container-Prüfung mit (`HEALTHCHECK` auf `/api/health`, alle 60 Sekunden). Docker und Unraid zeigen den Container damit als „healthy“ oder „unhealthy“; als Home-Assistant-App startet der Watchdog sie neu, wenn die Prüfung dreimal hintereinander scheitert. Der gleichlautende Eintrag in `deploy/standalone/docker-compose.yml` entfällt.
