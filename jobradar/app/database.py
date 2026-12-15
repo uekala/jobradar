@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 
 DEFAULT_DB_PATH = "/data/jobradar.db"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def database_path() -> str:
@@ -169,8 +169,24 @@ def initialize_database(db_path: str | None = None) -> None:
                 last_seen_at TEXT
             );
 
+            -- Mitteilungen, die die Handy-App selbst abholt, und die Schlüssel der Handys dafür.
+            CREATE TABLE IF NOT EXISTS notices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                target TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS notice_phones (
+                device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                last_seen_at TEXT NOT NULL
+            );
+
             INSERT INTO schema_meta(key, value)
-            VALUES ('schema_version', '5')
+            VALUES ('schema_version', '6')
             ON CONFLICT(key) DO UPDATE SET value = excluded.value;
             """
         )

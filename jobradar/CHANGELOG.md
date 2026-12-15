@@ -1,5 +1,10 @@
 # Änderungen der Jobradar-App
 
+## 0.11.0
+
+- **Benachrichtigungen direkt von der Handy-App.** Ist der Schalter in der App an (Einrichtung → Benachrichtigungen, ab App 1.1.0), zeigt sie neue Stellen und gescheiterte Suchläufe selbst. Home Assistant und ein fremder Dienst sind nicht beteiligt. Solange ein Handy selbst meldet, schickt Jobradar dasselbe nicht mehr an `notify_service`; hat sich drei Tage keines gemeldet, übernimmt wieder Home Assistant. Es gilt weiter `notify_min_score`.
+- Neue Schnittstellen: `PUT /api/notices` und `GET /api/notices/new` mit eigenem Schlüssel je Handy, der nur Mitteilungen lesen darf. Datenbankschema 6 (Tabellen `notices`, `notice_phones`); vor der Umstellung entsteht wie immer ein Backup.
+
 ## 0.10.0
 
 - **Neue Quelle Adzuna.** Stellen aus vielen Börsen, gesucht mit deinen Begriffen im Umkreis aus dem Suchprofil. Nötig ist ein kostenloser Schlüssel von developer.adzuna.com, einzutragen unter Einrichtung → „Adzuna hinzufügen“. Adzuna liefert nur einen Ausschnitt der Beschreibung; von Adzuna geschätzte Gehälter zählen nicht.
