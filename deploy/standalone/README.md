@@ -56,7 +56,8 @@ die Datei mit `chmod 600` schützen.
 | `HA_URL` | Adresse von Home Assistant, z. B. `http://192.168.1.20:8123`. Die IP eintragen, `.local`-Namen werden im Container oft nicht aufgelöst | leer |
 | `HA_TOKEN` | langlebiges Zugriffstoken (Home Assistant → Profil → Sicherheit) | leer |
 
-Meldungen brauchen `JOBRADAR_NOTIFY_SERVICE`, `HA_URL` und `HA_TOKEN` zusammen. Die Werte lassen sich statt als
+Meldungen über Home Assistant brauchen `JOBRADAR_NOTIFY_SERVICE`, `HA_URL` und `HA_TOKEN` zusammen; die Handy-App
+meldet auch ohne (siehe unten). Die Werte lassen sich statt als
 Umgebungsvariablen auch in `data/options.json` setzen (`search_time`, `notify_service`, `notify_min_score`);
 gesetzte Umgebungsvariablen haben Vorrang.
 
@@ -115,6 +116,14 @@ Einrichtung → Handy-App „Handy koppeln“ wählen, die Adresse eintragen, un
 (unterwegs die Adresse im eigenen VPN), und den Code in der App scannen. Jedes Handy bekommt ein eigenes Token;
 gespeichert wird nur dessen Hash. „Entfernen“ in der Geräteliste entzieht es. Der Port bleibt wie bisher im
 Heimnetz oder VPN und wird nicht am Router freigegeben.
+
+### Benachrichtigungen
+
+Die App zeigt neue Stellen und gescheiterte Suchläufe selbst, ohne Home Assistant: in der App unter Einrichtung
+„Benachrichtigungen“ einschalten. Sie fragt dafür etwa alle 15 Minuten den Server, auch wenn sie geschlossen ist;
+ruht das Handy lange, verschiebt Android das. Unterwegs muss der Server über das VPN erreichbar sein, sonst kommen die
+Meldungen nach (bis zu drei Tage alte). Solange ein Handy selbst meldet, bleibt `JOBRADAR_NOTIFY_SERVICE` still.
+`JOBRADAR_NOTIFY_MIN_SCORE` gilt für beide Wege.
 
 ## Umzug von der Home-Assistant-App
 

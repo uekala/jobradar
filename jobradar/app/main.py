@@ -22,6 +22,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import notices
 from .automation import last_scheduled_date, load_options, search_loop
 from .backup import (
     BackupError,
@@ -156,7 +157,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.10.0",
+    version="0.11.0",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -232,6 +233,10 @@ async def web_login(request: Request, call_next):
         request.state.login_recent = recent
         return await call_next(request)
     bearer = _bearer_token(request.headers.get("authorization"))
+    # Der Abruf der Mitteilungen hat einen eigenen Schlüssel und prüft ihn selbst.
+    if bearer and request.url.path == "/api/notices/new" and request.method == "GET":
+        request.state.login_recent = recent
+        return await call_next(request)
     if bearer:
         # Gekoppeltes Handy: eigenes Token statt des Passworts der Oberfläche.
         with connect() as db:
@@ -415,6 +420,41 @@ def end_session(request: Request) -> None:
         raise HTTPException(status_code=400, detail="Nur für gekoppelte Handys.")
     with connect() as db:
         db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+
+
+class NoticeSwitch(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/notices")
+def switch_notices(payload: NoticeSwitch, request: Request) -> dict[str, Any]:
+    """Mitteilungen dieses Handys ein- oder ausschalten; beim Einschalten kommt der Schlüssel für den Abruf."""
+    with connect() as db:
+        # Ohne Passwort der Oberfläche prüft die Anmeldung kein Token, dann hier.
+        device_id = getattr(request.state, "device_id", None) or device_for_token(
+            db, _bearer_token(request.headers.get("authorization")), now_iso()
+        )
+        if not device_id:
+            raise HTTPException(status_code=400, detail="Nur für gekoppelte Handys.")
+        if payload.enabled:
+            return {"enabled": True, **notices.turn_on(db, device_id)}
+        notices.turn_off(db, device_id)
+    return {"enabled": False}
+
+
+@app.get("/api/notices/new")
+def new_notices(request: Request, after: int = Query(default=0, ge=0, le=2**53)) -> Any:
+    """Was seit ``after`` neu ist. Meldet sich mit dem Schlüssel aus ``PUT /api/notices`` an."""
+    with connect() as db:
+        if notices.phone_for(db, _bearer_token(request.headers.get("authorization"))):
+            return notices.pull(db, after)
+    recent = getattr(request.state, "login_recent", None)
+    if recent is not None:
+        _note_login_failure(request.client.host if request.client else "", recent, time.monotonic())
+    # Am Kopf erkennt die App, dass wirklich Jobradar ablehnt und nicht ein fremdes Gerät unter derselben Adresse.
+    return JSONResponse(
+        {"detail": "Mitteilungen sind für dieses Handy aus."}, status_code=401, headers={"X-Notices": "off"}
+    )
 
 
 @app.get("/api/schedule")

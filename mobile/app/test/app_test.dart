@@ -17,6 +17,7 @@ class FakeApi implements JobradarApi {
   int searches = 0;
   bool unpaired = false;
   bool loggedOut = false;
+  final noticeCalls = <bool>[];
 
   void _check() {
     if (unpaired) {
@@ -161,6 +162,16 @@ class FakeApi implements JobradarApi {
   @override
   Future<void> deleteSource(String id) async {
     sourceItems.removeWhere((source) => source['id'] == id);
+  }
+
+  @override
+  Future<Json> switchNotices(bool enabled) async {
+    _check();
+    noticeCalls.add(enabled);
+    return <String, dynamic>{
+      'enabled': enabled,
+      if (enabled) ...{'token': 'n-token', 'after': 7},
+    };
   }
 
   @override

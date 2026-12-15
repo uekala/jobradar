@@ -53,6 +53,10 @@ abstract interface class JobradarApi {
 
   Future<void> deleteSource(String id);
 
+  /// Schaltet die Mitteilungen dieses Handys am Server ein oder aus. Beim
+  /// Einschalten kommen `token` und `after` für den Abruf im Hintergrund zurück.
+  Future<Json> switchNotices(bool enabled);
+
   Future<void> logout();
 }
 
@@ -187,6 +191,15 @@ class HttpJobradarApi implements JobradarApi {
   Future<void> deleteSource(String id) async {
     await _send('DELETE', '/api/sources/${Uri.encodeComponent(id)}');
   }
+
+  @override
+  Future<Json> switchNotices(bool enabled) async => jsonOf(
+    await _send(
+      'PUT',
+      '/api/notices',
+      body: <String, dynamic>{'enabled': enabled},
+    ),
+  );
 
   @override
   Future<void> logout() async {
