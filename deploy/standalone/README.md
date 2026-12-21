@@ -56,7 +56,8 @@ die Datei mit `chmod 600` schützen.
 | `HA_URL` | Adresse von Home Assistant, z. B. `http://192.168.1.20:8123`. Die IP eintragen, `.local`-Namen werden im Container oft nicht aufgelöst | leer |
 | `HA_TOKEN` | langlebiges Zugriffstoken (Home Assistant → Profil → Sicherheit) | leer |
 
-Meldungen brauchen `JOBRADAR_NOTIFY_SERVICE`, `HA_URL` und `HA_TOKEN` zusammen. Die Werte lassen sich statt als
+Meldungen über Home Assistant brauchen `JOBRADAR_NOTIFY_SERVICE`, `HA_URL` und `HA_TOKEN` zusammen; die Handy-App
+meldet auch ohne (siehe unten). Die Werte lassen sich statt als
 Umgebungsvariablen auch in `data/options.json` setzen (`search_time`, `notify_service`, `notify_min_score`);
 gesetzte Umgebungsvariablen haben Vorrang.
 
@@ -87,9 +88,7 @@ sie liegen und schreibt den Grund ins Protokoll. Einen anderen Pfad setzt `JOBRA
      "base_url": "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service",
      "config": {"days": 7, "min_score": 50, "max_details": 40, "exclude_temp_agencies": true}},
     {"id": "karriere-nrw", "name": "Karriere.NRW", "source_type": "api",
-     "base_url": "https://api.karriere.nrw/v1.0/opennrw", "config": {"limit": 50}},
-    {"id": "bund", "name": "service.bund.de", "source_type": "api", "enabled": false,
-     "queries": ["Systemadministrator", "IT-Administrator"], "config": {"limit": 150}}
+     "base_url": "https://api.karriere.nrw/v1.0/opennrw", "config": {"limit": 50}}
   ],
   "regeln": [
     {"id": "ausschluss", "data": {"name": "Ausbildung und Praktika", "category": "exclude",
@@ -107,7 +106,8 @@ lässt eine Regel nur im Titel suchen.
 |---|---|---|
 | `arbeitsagentur` | Jobbörse der Bundesagentur für Arbeit | Umkreis und, wenn im Profil gewählt, bundesweit Homeoffice |
 | `karriere-nrw` | Karriere.NRW, öffentlicher Dienst in NRW | Open-Data-Schnittstelle |
-| `bund` | service.bund.de, Bund, Länder und Kommunen | liest den angebotenen RSS-Feed, 30 Sekunden Pause je Suchbegriff. Die robots.txt der Seite schließt den Suchpfad für automatische Abrufe aus; die Quelle deshalb nur bewusst einschalten |
+| `adzuna` | Adzuna, Stellen aus vielen Börsen | braucht `app_id` und `app_key` von [developer.adzuna.com](https://developer.adzuna.com/) in `config`; nur Ausschnitt der Beschreibung |
+| `personio` | Karriereseiten einzelner Firmen bei Personio | Firmen als Liste `companies` in `config`, etwa `["firma"]` für firma.jobs.personio.de; ohne Umkreis |
 
 ## Handy-App
 
@@ -116,6 +116,14 @@ Einrichtung → Handy-App „Handy koppeln“ wählen, die Adresse eintragen, un
 (unterwegs die Adresse im eigenen VPN), und den Code in der App scannen. Jedes Handy bekommt ein eigenes Token;
 gespeichert wird nur dessen Hash. „Entfernen“ in der Geräteliste entzieht es. Der Port bleibt wie bisher im
 Heimnetz oder VPN und wird nicht am Router freigegeben.
+
+### Benachrichtigungen
+
+Die App zeigt neue Stellen und gescheiterte Suchläufe selbst, ohne Home Assistant: in der App unter Einrichtung
+„Benachrichtigungen“ einschalten. Sie fragt dafür etwa alle 15 Minuten den Server, auch wenn sie geschlossen ist;
+ruht das Handy lange, verschiebt Android das. Unterwegs muss der Server über das VPN erreichbar sein, sonst kommen die
+Meldungen nach (bis zu drei Tage alte). Solange ein Handy selbst meldet, bleibt `JOBRADAR_NOTIFY_SERVICE` still.
+`JOBRADAR_NOTIFY_MIN_SCORE` gilt für beide Wege.
 
 ## Umzug von der Home-Assistant-App
 

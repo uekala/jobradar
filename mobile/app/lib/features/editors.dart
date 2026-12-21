@@ -279,7 +279,7 @@ class _SourceEditorState extends State<SourceEditor> {
     children: [
       if (!_searchable)
         const InfoCard(
-          'Eigene Quellen fragt Jobradar nicht selbst ab. Sie sind eine Merkliste mit Link. Automatisch durchsucht werden Arbeitsagentur, Karriere.NRW und service.bund.de.',
+          'Eigene Quellen fragt Jobradar nicht selbst ab. Sie sind eine Merkliste mit Link. Automatisch durchsucht werden Arbeitsagentur und Karriere.NRW.',
         ),
       TextField(
         controller: _name,

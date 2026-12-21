@@ -2,9 +2,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/app_store.dart';
 import 'applications_page.dart';
+import 'job_detail_page.dart';
 import 'jobs_page.dart';
 import 'search_page.dart';
 import 'setup_page.dart';
+import 'widgets.dart';
 
 class HomeShell extends StatefulWidget {
   const HomeShell({super.key, required this.store});
@@ -19,6 +21,32 @@ class _HomeShellState extends State<HomeShell> {
   static const _titles = ['Stellen', 'Bewerbungen', 'Suche', 'Einrichtung'];
 
   int _index = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.notices.listen(_openTarget);
+  }
+
+  @override
+  void dispose() {
+    widget.store.notices.stopListening();
+    super.dispose();
+  }
+
+  /// Öffnet, worum es in der angetippten Mitteilung geht.
+  void _openTarget(String target) {
+    if (!mounted) return;
+    // Eine offene Unterseite läge sonst über dem Ziel.
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    setState(() => _index = target == 'search' ? 2 : 0);
+    if (target.startsWith('job:')) {
+      openPage<void>(
+        context,
+        JobDetailPage(store: widget.store, jobId: target.substring(4)),
+      );
+    }
+  }
 
   Widget _page() {
     final store = widget.store;

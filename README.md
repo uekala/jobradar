@@ -54,8 +54,8 @@ Im Repository-Root:
 ```bash
 python -m pip install -r requirements_test.txt ruff
 python tools/check_versions.py
-ruff check custom_components/jobradar tools/check_versions.py tests/test_api.py tests/test_bund.py tests/test_integration.py tests/test_pay.py tests/test_scoring.py
-ruff format --check custom_components/jobradar tools/check_versions.py tests/test_api.py tests/test_bund.py tests/test_integration.py tests/test_pay.py tests/test_scoring.py
+ruff check custom_components/jobradar tools/check_versions.py tests/test_api.py tests/test_integration.py tests/test_pay.py tests/test_scoring.py
+ruff format --check custom_components/jobradar tools/check_versions.py tests/test_api.py tests/test_integration.py tests/test_pay.py tests/test_scoring.py
 pytest -q
 ```
 

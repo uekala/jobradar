@@ -15,7 +15,6 @@ const appVersion = String.fromEnvironment(
 const knownSources = <String, String>{
   'arbeitsagentur': 'Arbeitsagentur',
   'karriere-nrw': 'Karriere.NRW',
-  'bund': 'service.bund.de',
 };
 
 /// Suchprofil, Quellen, Regeln und die Verbindung zum Server.
@@ -33,6 +32,7 @@ class _SetupPageState extends State<SetupPage> {
   List<Json> _sources = <Json>[];
   List<Json> _rules = <Json>[];
   bool _loaded = false;
+  bool _noticesBusy = false;
   String? _error;
 
   @override
@@ -119,6 +119,65 @@ class _SetupPageState extends State<SetupPage> {
     } on FormatException catch (e) {
       messenger.showSnackBar(SnackBar(content: Text(e.message.toString())));
     }
+  }
+
+  Future<void> _setNotices(bool value) async {
+    final notices = widget.store.notices;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _noticesBusy = true);
+    try {
+      if (value && !await notices.askPermission()) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: const Text(
+              'Android erlaubt Jobradar keine Benachrichtigungen.',
+            ),
+            action: SnackBarAction(
+              label: 'Einstellungen',
+              onPressed: notices.openSettings,
+            ),
+          ),
+        );
+        return;
+      }
+      final problem = await widget.store.setNotices(value);
+      if (problem != null) {
+        messenger.showSnackBar(SnackBar(content: Text(problem)));
+      }
+    } finally {
+      if (mounted) setState(() => _noticesBusy = false);
+    }
+  }
+
+  Widget _noticesCard() {
+    final notices = widget.store.notices;
+    return ValueListenableBuilder<bool>(
+      valueListenable: notices.on,
+      builder: (context, on, _) => Card(
+        margin: EdgeInsets.zero,
+        child: Column(
+          children: [
+            SwitchListTile(
+              title: const Text('Dieses Handy meldet sich selbst'),
+              subtitle: Text(
+                on
+                    ? 'Neue Stellen kommen von dieser App, nicht aus Home Assistant. Sie sieht etwa alle 15 Minuten nach.'
+                    : 'Neue Stellen und gescheiterte Suchläufe direkt von dieser App',
+              ),
+              value: on,
+              onChanged: _noticesBusy ? null : _setNotices,
+            ),
+            if (on)
+              ListTile(
+                title: const Text('Arten und Töne'),
+                subtitle: const Text('In den Einstellungen von Android'),
+                trailing: const Icon(Icons.open_in_new),
+                onTap: notices.openSettings,
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _unpair() async {
@@ -287,6 +346,11 @@ class _SetupPageState extends State<SetupPage> {
               'Regeln wirken beim nächsten Suchlauf auf den Match-Score.',
               style: theme.textTheme.bodySmall,
             ),
+            const SizedBox(height: 12),
+          ],
+          if (store.notices.supported) ...[
+            const SectionTitle('Benachrichtigungen'),
+            _noticesCard(),
             const SizedBox(height: 12),
           ],
           const SectionTitle('Verbindung'),

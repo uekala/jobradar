@@ -15,11 +15,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .api import JobsucheClient, JobsucheError
-from .bund import BundClient, BundError
 from .const import (
     ACTION_HIDE,
-    BUND_INTERVAL,
-    CONF_BUND,
     CONF_EXCLUDED_EMPLOYERS,
     CONF_EXCLUDED_WORDS,
     CONF_INTERVAL,
@@ -128,14 +125,10 @@ class JobradarCoordinator(DataUpdateCoordinator[Snapshot]):
         )
         session = async_get_clientsession(hass)
         self.client = JobsucheClient(session)
-        self.bund = BundClient(session)
-        self._bund_last: datetime | None = None
-        self._geo: dict[str, list[float] | None] = {}
         self._held: list[str] = []  # in der Ruhezeit gefunden, noch nicht gemeldet
         self._hidden_employers: dict[str, int] = {}
         self._last_cleanup = ""
         self.removed_expired = 0
-        self.bund_nearby: dict[str, int] = {}
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
         )
@@ -164,7 +157,6 @@ class JobradarCoordinator(DataUpdateCoordinator[Snapshot]):
         self._initialized = bool(stored.get("initialized"))
         self._seen = dict(stored.get("seen") or {})
         self._hidden = set(stored.get("hidden") or [])
-        self._geo = dict(stored.get("geo") or {})
         self._held = list(stored.get("held") or [])
         self._hidden_employers = dict(stored.get("hidden_employers") or {})
         self._last_cleanup = str(stored.get("last_cleanup") or "")
@@ -187,7 +179,6 @@ class JobradarCoordinator(DataUpdateCoordinator[Snapshot]):
                 "initialized": self._initialized,
                 "seen": self._seen,
                 "hidden": sorted(self._hidden),
-                "geo": self._geo,
                 "held": self._held,
                 "hidden_employers": self._hidden_employers,
                 "last_cleanup": self._last_cleanup,
@@ -266,87 +257,7 @@ class JobradarCoordinator(DataUpdateCoordinator[Snapshot]):
                         found[job.refnr].remote |= job.remote
                     else:
                         found[job.refnr] = job
-        await self._async_search_bund(found, location, radius)
         return found, queries, errors
-
-    def _bund_due(self) -> bool:
-        if not self._initialized or self._bund_last is None:
-            return True
-        return dt_util.utcnow() - self._bund_last >= BUND_INTERVAL
-
-    async def _async_search_bund(self, found: dict[str, Job], location: str, radius: int) -> None:
-        """service.bund.de: öffentlicher Dienst, im selben Umkreis wie die Jobbörse."""
-        if not self.conf.get(CONF_BUND, True) or not location or not self._bund_due():
-            return
-        self._bund_last = dt_util.utcnow()
-        terms = self.profile.search_terms
-        if not self.bund.probe and terms:
-            await self.bund.async_probe(terms[0], self._place_variants(found, location), radius)
-        failed = 0
-        for term in terms:
-            try:
-                jobs = await self.bund.search(
-                    term,
-                    place=None if self.bund.nationwide else self.bund.place,
-                    radius=None if self.bund.nationwide else radius or None,
-                )
-            except BundError as err:
-                failed += 1
-                _LOGGER.debug("bund.de: Suche nach %s fehlgeschlagen: %s", term, err)
-                continue
-            for job in jobs:
-                if job.refnr in found or job.refnr in self._seen:
-                    continue
-                if self.bund.nationwide:
-                    near = await self._async_nearby(job, radius)
-                    key = "im_umkreis" if near else "aussortiert"
-                    self.bund_nearby[key] = self.bund_nearby.get(key, 0) + 1
-                    if not near:
-                        continue
-                found[job.refnr] = job
-        if terms and failed == len(terms):
-            _LOGGER.warning("service.bund.de ist gerade nicht erreichbar: %s", self.bund.last_error)
-
-    @staticmethod
-    def _place_variants(found: dict[str, Job], location: str) -> dict[str, str]:
-        """Ortsangaben zum Ausprobieren, z. B. "47798 Krefeld", "47798", "Krefeld"."""
-        wanted = normalize(location)
-        postcode = next(
-            (
-                job.postcode
-                for job in found.values()
-                if job.postcode and job.from_jobboerse and normalize(job.place) == wanted
-            ),
-            "",
-        )
-        variants: dict[str, str] = {}
-        if postcode:
-            variants["plz_ort"] = f"{postcode} {location}"
-            variants["plz"] = postcode
-        variants["ort"] = location
-        return variants
-
-    async def _async_nearby(self, job: Job, radius: int) -> bool:
-        """Für die bundesweite Suche: liegt die Stelle im Umkreis?"""
-        if not radius:
-            return True
-        # Nur Stellen verorten, deren Titel überhaupt passt; das spart Abfragen
-        score_job(job, self.profile)
-        if job.excluded or job.score < self.min_score - 20:
-            return False
-        key = job.postcode or normalize(job.place)
-        if not key:
-            return False
-        if key not in self._geo:
-            coords = await self.client.geocode(f"{job.postcode} {job.place}".strip())
-            self._geo[key] = list(coords) if coords else None
-        coords = self._geo[key]
-        if not coords:
-            return False
-        job.lat, job.lon = coords
-        home = (self.hass.config.latitude, self.hass.config.longitude)
-        job.distance_km = round(distance_km(home[0], home[1], job.lat, job.lon), 1)
-        return job.distance_km <= radius
 
     async def _async_update_data(self) -> Snapshot:
         first_run = not self._initialized

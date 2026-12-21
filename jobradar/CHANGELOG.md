@@ -1,5 +1,22 @@
 # Änderungen der Jobradar-App
 
+## 0.11.0
+
+- **Benachrichtigungen direkt von der Handy-App.** Ist der Schalter in der App an (Einrichtung → Benachrichtigungen, ab App 1.1.0), zeigt sie neue Stellen und gescheiterte Suchläufe selbst. Home Assistant und ein fremder Dienst sind nicht beteiligt. Solange ein Handy selbst meldet, schickt Jobradar dasselbe nicht mehr an `notify_service`; hat sich drei Tage keines gemeldet, übernimmt wieder Home Assistant. Es gilt weiter `notify_min_score`.
+- Neue Schnittstellen: `PUT /api/notices` und `GET /api/notices/new` mit eigenem Schlüssel je Handy, der nur Mitteilungen lesen darf. Datenbankschema 6 (Tabellen `notices`, `notice_phones`); vor der Umstellung entsteht wie immer ein Backup.
+
+## 0.10.0
+
+- **Neue Quelle Adzuna.** Stellen aus vielen Börsen, gesucht mit deinen Begriffen im Umkreis aus dem Suchprofil. Nötig ist ein kostenloser Schlüssel von developer.adzuna.com, einzutragen unter Einrichtung → „Adzuna hinzufügen“. Adzuna liefert nur einen Ausschnitt der Beschreibung; von Adzuna geschätzte Gehälter zählen nicht.
+- **Neue Quelle Personio.** Offene Stellen einzelner Firmen, deren Karriereseite bei Personio liegt: Firmen unter Einrichtung → „Personio hinzufügen“ eintragen. Übernommen wird, was einen Suchbegriff im Titel hat.
+- Gibt es eine Stelle von Adzuna oder Personio schon aus einer anderen Quelle (gleicher Titel, Arbeitgeber und Ort), legt Jobradar keine zweite an. Adzuna kommt im Suchlauf als letzte Quelle an die Reihe, damit das Original gewinnt.
+- Der App-Key verlässt den Dienst nicht: Schnittstelle und Oberfläche zeigen ihn nur als `***`.
+- Scheitert bei diesen Quellen ein einzelner Suchbegriff oder eine Firma, nennt der Suchlauf das, und die übrigen Treffer bleiben.
+
+## 0.9.3
+
+- **service.bund.de entfernt.** Die Seite ist im Dezember 2026 neu gestartet und bietet den RSS-Feed, den Jobradar gelesen hat, nicht mehr an; jeder Suchlauf endete deshalb mit „HTTP 404“. Eine eingerichtete Quelle wird beim Start einmalig ausgeschaltet und steht danach mit Link in der Merkliste. Gespeicherte Stellen bleiben.
+
 ## 0.9.2
 
 - Das Image bringt eine Container-Prüfung mit (`HEALTHCHECK` auf `/api/health`, alle 60 Sekunden). Docker und Unraid zeigen den Container damit als „healthy“ oder „unhealthy“; als Home-Assistant-App startet der Watchdog sie neu, wenn die Prüfung dreimal hintereinander scheitert. Der gleichlautende Eintrag in `deploy/standalone/docker-compose.yml` entfällt.

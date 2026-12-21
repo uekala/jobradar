@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -21,6 +22,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import notices
 from .automation import last_scheduled_date, load_options, search_loop
 from .backup import (
     BackupError,
@@ -43,9 +45,11 @@ from .pairing import (
     redeem_pairing_secret,
 )
 from .scoring import evaluate_vacancy, evaluate_vacancy_detailed
+from .sources.adzuna import search_vacancies as search_adzuna
 from .sources.arbeitsagentur import search_vacancies as search_arbeitsagentur
-from .sources.bund import search_vacancies as search_bund
 from .sources.karriere_nrw import search_vacancies
+from .sources.personio import company_host
+from .sources.personio import search_vacancies as search_personio
 
 JobStatus = Literal["neu", "gemerkt", "beworben", "absage", "verworfen"]
 
@@ -118,6 +122,7 @@ async def backup_loop(stop: asyncio.Event, interval: float) -> None:
 async def lifespan(app: FastAPI):
     initialize_database()
     apply_setup_file()
+    retire_sources()
     if not os.environ.get("SUPERVISOR_TOKEN") and not web_password():
         _LOGGER.warning(
             "Eigenständiger Betrieb ohne JOBRADAR_WEB_PASSWORD: Die Oberfläche ist für jeden offen, der den Port erreicht"
@@ -152,7 +157,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.9.2",
+    version="0.11.0",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -228,6 +233,10 @@ async def web_login(request: Request, call_next):
         request.state.login_recent = recent
         return await call_next(request)
     bearer = _bearer_token(request.headers.get("authorization"))
+    # Der Abruf der Mitteilungen hat einen eigenen Schlüssel und prüft ihn selbst.
+    if bearer and request.url.path == "/api/notices/new" and request.method == "GET":
+        request.state.login_recent = recent
+        return await call_next(request)
     if bearer:
         # Gekoppeltes Handy: eigenes Token statt des Passworts der Oberfläche.
         with connect() as db:
@@ -281,9 +290,20 @@ class RuleUpdate(BaseModel):
     data: dict[str, Any]
 
 
-# Die Oberfläche liegt als eigene Datei neben dem Code, damit sie sich wie eine
-# normale HTML-Seite bearbeiten lässt. Sie wird einmal beim Start gelesen.
-_PAGE = (Path(__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+# Die Oberfläche liegt als drei Dateien neben dem Code: Gerüst, Stil und Skript.
+# Beim Start werden sie zu einer Seite zusammengesetzt und so in einer Antwort
+# ausgeliefert – das hält Ingress, Anmeldung und Kompression unverändert.
+_STATIC = Path(__file__).parent / "static"
+
+
+def _load_page() -> str:
+    def read(name: str) -> str:
+        return (_STATIC / name).read_text(encoding="utf-8")
+
+    return read("index.html").replace("{{CSS}}", read("app.css")).replace("{{JS}}", read("app.js"))
+
+
+_PAGE = _load_page()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -400,6 +420,41 @@ def end_session(request: Request) -> None:
         raise HTTPException(status_code=400, detail="Nur für gekoppelte Handys.")
     with connect() as db:
         db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+
+
+class NoticeSwitch(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/notices")
+def switch_notices(payload: NoticeSwitch, request: Request) -> dict[str, Any]:
+    """Mitteilungen dieses Handys ein- oder ausschalten; beim Einschalten kommt der Schlüssel für den Abruf."""
+    with connect() as db:
+        # Ohne Passwort der Oberfläche prüft die Anmeldung kein Token, dann hier.
+        device_id = getattr(request.state, "device_id", None) or device_for_token(
+            db, _bearer_token(request.headers.get("authorization")), now_iso()
+        )
+        if not device_id:
+            raise HTTPException(status_code=400, detail="Nur für gekoppelte Handys.")
+        if payload.enabled:
+            return {"enabled": True, **notices.turn_on(db, device_id)}
+        notices.turn_off(db, device_id)
+    return {"enabled": False}
+
+
+@app.get("/api/notices/new")
+def new_notices(request: Request, after: int = Query(default=0, ge=0, le=2**53)) -> Any:
+    """Was seit ``after`` neu ist. Meldet sich mit dem Schlüssel aus ``PUT /api/notices`` an."""
+    with connect() as db:
+        if notices.phone_for(db, _bearer_token(request.headers.get("authorization"))):
+            return notices.pull(db, after)
+    recent = getattr(request.state, "login_recent", None)
+    if recent is not None:
+        _note_login_failure(request.client.host if request.client else "", recent, time.monotonic())
+    # Am Kopf erkennt die App, dass wirklich Jobradar ablehnt und nicht ein fremdes Gerät unter derselben Adresse.
+    return JSONResponse(
+        {"detail": "Mitteilungen sind für dieses Handy aus."}, status_code=401, headers={"X-Notices": "off"}
+    )
 
 
 @app.get("/api/schedule")
@@ -808,6 +863,55 @@ class SourceUpdate(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+# Zugangsdaten in der Konfiguration einer Quelle verlassen den Dienst nie: Die API zeigt sie als
+# MASKED_SECRET, und wer diesen Wert zurückschickt, behält den gespeicherten.
+SECRET_CONFIG_KEYS = ("app_key",)
+MASKED_SECRET = "***"
+
+
+def _masked_config(config: dict[str, Any]) -> dict[str, Any]:
+    return {key: MASKED_SECRET if key in SECRET_CONFIG_KEYS and value else value for key, value in config.items()}
+
+
+def _with_stored_secrets(db: Any, source_id: str, config: dict[str, Any]) -> dict[str, Any]:
+    masked = [key for key in SECRET_CONFIG_KEYS if config.get(key) == MASKED_SECRET]
+    if not masked:
+        return config
+    row = db.execute("SELECT config_json FROM job_sources WHERE id = ?", (source_id,)).fetchone()
+    stored = json.loads(row["config_json"]) if row else {}
+    merged = {key: value for key, value in config.items() if key not in masked}
+    merged.update({key: stored[key] for key in masked if stored.get(key)})
+    return merged
+
+
+def _check_source(source_id: str, payload: SourceUpdate, config: dict[str, Any]) -> None:
+    """Eingaben prüfen, die sonst erst beim nächsten Suchlauf auffallen würden."""
+    if payload.source_type != "api":
+        return
+    if source_id == "adzuna" and payload.enabled and not (_option(config, "app_id") and _option(config, "app_key")):
+        raise HTTPException(status_code=400, detail="Für Adzuna fehlen App-ID und App-Key (kostenlos auf developer.adzuna.com)")
+    if source_id == "personio":
+        companies = _companies(config)
+        if payload.enabled and not companies:
+            raise HTTPException(status_code=400, detail="Für Personio fehlt mindestens eine Firma")
+        if len(companies) > 50:
+            raise HTTPException(status_code=400, detail="Höchstens 50 Firmen")
+        for company in companies:
+            try:
+                company_host(company)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+def _option(config: dict[str, Any], key: str) -> str:
+    return str(config.get(key) or "").strip()
+
+
+def _companies(config: dict[str, Any]) -> list[str]:
+    value = config.get("companies")
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
+
+
 @app.get("/api/sources")
 def list_sources() -> dict[str, Any]:
     with connect() as db:
@@ -825,7 +929,7 @@ def list_sources() -> dict[str, Any]:
                 # Abgefragt wird nur, wofür es einen Adapter gibt; alles andere ist eine Merkliste.
                 "searchable": row["id"] in SOURCE_ADAPTERS and row["source_type"] == "api",
                 "queries": json.loads(row["query_json"]),
-                "config": json.loads(row["config_json"]),
+                "config": _masked_config(json.loads(row["config_json"])),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
@@ -847,7 +951,7 @@ def _upsert_source(db: Any, source_id: str, payload: SourceUpdate, updated: str)
         (
             source_id, payload.name, payload.source_type, payload.base_url,
             int(payload.enabled), json.dumps(payload.queries, ensure_ascii=False),
-            json.dumps(payload.config, ensure_ascii=False), updated, updated,
+            json.dumps(_with_stored_secrets(db, source_id, payload.config), ensure_ascii=False), updated, updated,
         ),
     )
 
@@ -858,10 +962,12 @@ def save_source(source_id: str, payload: SourceUpdate) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Ungültige Quellen-ID")
     updated = now_iso()
     with connect() as db:
+        _check_source(source_id, payload, _with_stored_secrets(db, source_id, payload.config))
         _upsert_source(db, source_id, payload, updated)
     return {
         "id": source_id,
         **payload.model_dump(),
+        "config": _masked_config(payload.config),
         "updated_at": updated,
     }
 
@@ -921,12 +1027,25 @@ def _search_arbeitsagentur(source: Any, profile: dict[str, Any], known_ids: set[
     )
 
 
-def _search_bund(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
+def _search_adzuna(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
     settings = _source_settings(source, profile)
-    return search_bund(
+    config = settings["config"]
+    return search_adzuna(
         terms=settings["queries"],
+        app_id=_option(config, "app_id"),
+        app_key=_option(config, "app_key"),
         location=settings["location"],
         radius_km=settings["radius_km"],
+        days=int(config.get("days", 7)),
+        limit=int(config.get("limit", 150)),
+    )
+
+
+def _search_personio(source: Any, profile: dict[str, Any], known_ids: set[str]) -> list[dict]:
+    settings = _source_settings(source, profile)
+    return search_personio(
+        terms=settings["queries"],
+        companies=_companies(settings["config"]),
         limit=int(settings["config"].get("limit", 150)),
     )
 
@@ -935,8 +1054,75 @@ def _search_bund(source: Any, profile: dict[str, Any], known_ids: set[str]) -> l
 SOURCE_ADAPTERS: dict[str, Any] = {
     "karriere-nrw": _search_karriere_nrw,
     "arbeitsagentur": _search_arbeitsagentur,
-    "bund": _search_bund,
+    "personio": _search_personio,
+    "adzuna": _search_adzuna,
 }
+
+# Diese Quellen zeigen oft Anzeigen, die es auch bei den anderen gibt. Dort zählt deshalb zusätzlich
+# zur Adresse, ob Titel, Arbeitgeber und Ort übereinstimmen. Adzuna sammelt fremde Anzeigen und
+# kommt als letzte an die Reihe, damit das Original mit voller Beschreibung gewinnt.
+OVERLAPPING_PREFIXES = ("adzuna:", "personio:")
+SEARCHED_LAST = ("adzuna",)
+
+_GENDER = re.compile(r"\((?:[mwdfxgn]|div|all genders?)(?:\s*[/|,*]\s*(?:[mwdfxgn]|div))*\)", re.IGNORECASE)
+_LEGAL_FORM = re.compile(r"\b(?:gmbh|mbh|ag|se|kg|kgaa|ohg|ug|e\.?\s?v|co|und|haftungsbeschränkt)\b\.?", re.IGNORECASE)
+
+
+def _posting_key(title: Any, company: Any) -> tuple[str, str] | None:
+    """Titel und Arbeitgeber ohne Geschlechtsangabe, Rechtsform und Satzzeichen."""
+    def words(text: str) -> str:
+        return " ".join(re.sub(r"[^\w]+", " ", text.casefold()).split())
+    key = words(_GENDER.sub(" ", str(title or ""))), words(_LEGAL_FORM.sub(" ", str(company or "")))
+    return key if all(key) else None
+
+
+def _same_place(first: Any, second: Any) -> bool:
+    """„Krefeld“ und „Krefeld, Nordrhein-Westfalen“ gelten als gleich; fehlt ein Ort, auch."""
+    def city(text: Any) -> str:
+        return re.split(r"[,(/]", str(text or "").casefold())[0].strip()
+    return not city(first) or not city(second) or city(first) == city(second)
+
+
+def _known_posting(db: Any, vacancy: dict[str, Any]) -> Any:
+    """Dieselbe Stelle aus einer anderen Quelle, falls eine der beiden Quellen sich überschneidet."""
+    key = _posting_key(vacancy.get("title"), vacancy.get("company"))
+    if key is None:
+        return None
+    prefix = vacancy["id"].split(":", 1)[0] + ":"
+    for row in db.execute("SELECT id, title, company, location FROM jobs"):
+        if row["id"].startswith(prefix):
+            continue
+        if not vacancy["id"].startswith(OVERLAPPING_PREFIXES) and not row["id"].startswith(OVERLAPPING_PREFIXES):
+            continue
+        if _posting_key(row["title"], row["company"]) == key and _same_place(row["location"], vacancy.get("location")):
+            return row
+    return None
+
+
+# Quellen, die es nicht mehr gibt: ID -> Grund für das Protokoll
+RETIRED_SOURCES = {
+    "bund": "service.bund.de bietet seit dem Neustart der Seite im Dezember 2026 keinen RSS-Feed mehr an",
+}
+
+
+def retire_sources() -> list[str]:
+    """Macht weggefallene Quellen beim Start zu ausgeschalteten Einträgen der Merkliste.
+
+    Ohne das würde jeder Suchlauf sie als „nicht abgefragt“ melden und nur teilweise gelingen.
+    Danach sind sie vom Typ „web“; wer sie als Merkliste wieder einschaltet, behält das.
+    """
+    retired = []
+    with connect() as db:
+        for source_id, reason in RETIRED_SOURCES.items():
+            cursor = db.execute(
+                """UPDATE job_sources SET enabled = 0, source_type = 'web', updated_at = ?
+                WHERE id = ? AND source_type = 'api'""",
+                (now_iso(), source_id),
+            )
+            if cursor.rowcount:
+                retired.append(source_id)
+                _LOGGER.warning("Quelle „%s“ ausgeschaltet: %s", source_id, reason)
+    return retired
 
 
 # ---------- Einrichtungsdatei ----------
@@ -1071,6 +1257,7 @@ def _search_run(trigger: str) -> dict[str, Any]:
         source for source in sources
         if source["id"] in SOURCE_ADAPTERS and source["source_type"] == "api"
     ]
+    supported_sources.sort(key=lambda source: source["id"] in SEARCHED_LAST)
     skipped_sources = [
         {"id": source["id"], "name": source["name"], "source_type": source["source_type"]}
         for source in sources
@@ -1081,6 +1268,7 @@ def _search_run(trigger: str) -> dict[str, Any]:
             config = json.loads(source["config_json"])
             min_score = int(config.get("min_score", 0) or 0)
             vacancies = SOURCE_ADAPTERS[source["id"]](source, profile, known_ids)
+            errors.extend(f"{source['name']}: {warning}" for warning in getattr(vacancies, "warnings", []))
             now = now_iso()
             with connect() as db:
                 for vacancy in vacancies:
@@ -1097,6 +1285,8 @@ def _search_run(trigger: str) -> dict[str, Any]:
                         duplicate = db.execute(
                             "SELECT id FROM jobs WHERE url = ? LIMIT 1", (vacancy["url"],)
                         ).fetchone()
+                    if exists is None and duplicate is None:
+                        duplicate = _known_posting(db, vacancy)
                     if duplicate is not None or (exists is not None and exists["imported_score"] is not None):
                         found_total += 1
                         db.execute(

@@ -1,4 +1,4 @@
-"""Täglicher Suchplan und Benachrichtigungen über Home Assistant.
+"""Täglicher Suchplan und Benachrichtigungen über die Handy-App oder Home Assistant.
 
 Die App läuft als Home-Assistant-App (Add-on). Ihre Optionen stehen in
 ``/data/options.json``; ohne diese Datei (lokale Entwicklung, Tests) wird
@@ -19,6 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import notices
 from .database import connect
 
 _LOGGER = logging.getLogger("jobradar")
@@ -221,13 +222,34 @@ def send_notification(service: str, title: str, message: str) -> None:
     _home_assistant("POST", f"/api/services/notify/{service}", payload)
 
 
+def _tell_phones(result: dict[str, Any], title: str, message: str, min_score: int) -> bool:
+    """Legt die Meldung für Handys bereit, die selbst melden. False, wenn gerade keines das tut."""
+    failed = (result.get("run") or {}).get("status") == "failed"
+    jobs = [job for job in result.get("new_jobs") or [] if (job.get("score") or 0) >= min_score]
+    target = "search" if failed else f"job:{jobs[0]['id']}" if len(jobs) == 1 and jobs[0].get("id") else "jobs"
+    # Der Name der App steht schon über jeder Mitteilung.
+    title = title.removeprefix("Jobradar: ").removesuffix(" im Jobradar")
+    try:
+        with connect() as db:
+            if not notices.phones_listen(db):
+                return False
+            notices.add(db, "problems" if failed else "jobs", title, message, target)
+    except Exception as err:  # dann eben über Home Assistant
+        _LOGGER.error("Mitteilung für die Handy-App nicht gespeichert: %s", err)
+        return False
+    return True
+
+
 def notify_result(result: dict[str, Any], options: dict[str, Any]) -> bool:
-    """Meldet das Ergebnis eines Laufs per Push, wenn ein Dienst eingerichtet ist. Wirft nie."""
+    """Meldet das Ergebnis eines Laufs: über gekoppelte Handys, sonst über Home Assistant. Wirft nie."""
+    min_score = int(options.get("notify_min_score", 70))
+    notification = build_notification(result, min_score)
+    if notification is None:
+        return False
+    if _tell_phones(result, *notification, min_score):
+        return True
     service = options.get("notify_service")
     if not service:
-        return False
-    notification = build_notification(result, int(options.get("notify_min_score", 70)))
-    if notification is None:
         return False
     try:
         send_notification(service, *notification)

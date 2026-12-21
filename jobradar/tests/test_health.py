@@ -50,7 +50,7 @@ def test_database_schema_and_version(tmp_path):
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()
     assert {"schema_meta", "jobs", "runs", "profile", "search_rules"} <= tables
-    assert version["value"] == "5"
+    assert version["value"] == "6"
     assert "job_sources" in tables
     assert "base_score" in {row["name"] for row in connect(str(db_file)).execute("PRAGMA table_info(jobs)")}
 
@@ -255,7 +255,7 @@ def test_existing_version_one_database_is_upgraded_without_data_loss(tmp_path):
         sources = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='job_sources'").fetchone()
     assert job["title"] == "Vorhandene Stelle"
     assert job["status"] == "gemerkt"
-    assert version["value"] == "5"
+    assert version["value"] == "6"
     assert sources is not None
 
 
@@ -319,7 +319,7 @@ def test_existing_version_two_database_adds_base_score_without_data_loss(tmp_pat
     assert job["score"] == 74
     assert job["base_score"] == 74
     assert job["status"] == "gemerkt"
-    assert version["value"] == "5"
+    assert version["value"] == "6"
 
 
 def test_rule_can_be_deleted_and_unknown_rule_returns_404(tmp_path, monkeypatch):
@@ -382,7 +382,7 @@ def test_search_run_reports_unsupported_enabled_sources_as_skipped(tmp_path, mon
 def test_sources_tell_whether_the_search_queries_them(tmp_path, monkeypatch):
     client, _ = client_for(tmp_path, monkeypatch)
     try:
-        for source_id, source_type in (("arbeitsagentur", "api"), ("bund", "web"), ("stepstone", "api")):
+        for source_id, source_type in (("arbeitsagentur", "api"), ("karriere-nrw", "web"), ("stepstone", "api")):
             response = client.put(f"/api/sources/{source_id}", json={
                 "name": source_id, "source_type": source_type, "enabled": True, "queries": [], "config": {},
             })
@@ -390,8 +390,8 @@ def test_sources_tell_whether_the_search_queries_them(tmp_path, monkeypatch):
         listed = client.get("/api/sources").json()
         searchable = {item["id"]: item["searchable"] for item in listed["items"]}
         # Abgefragt wird nur, wofür es einen Adapter gibt und was als API angelegt ist.
-        assert searchable == {"arbeitsagentur": True, "bund": False, "stepstone": False}
-        assert listed["supported"] == ["arbeitsagentur", "bund", "karriere-nrw"]
+        assert searchable == {"arbeitsagentur": True, "karriere-nrw": False, "stepstone": False}
+        assert listed["supported"] == ["adzuna", "arbeitsagentur", "karriere-nrw", "personio"]
         page = client.get("/").text
         assert "wird nicht automatisch abgefragt" in page
         assert "+ Eigene Quelle" in page

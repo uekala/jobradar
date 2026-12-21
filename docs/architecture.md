@@ -120,7 +120,7 @@ Jede Phase erhält automatisierte Tests und wird erst danach auf Home Assistant 
 
 ## Suchlauf, Zeitplan und Benachrichtigung (ab 0.5.0)
 
-- **Quellen mit Adapter:** `arbeitsagentur` (Jobsuche der Bundesagentur für Arbeit) und `karriere-nrw`. Eine Quelle wird abgefragt, wenn sie aktiv ist, den Typ „API“ hat und ihre ID einen Adapter besitzt; alle anderen aktiven Quellen nennt der Lauf als „noch nicht angebunden“.
+- **Quellen mit Adapter:** `arbeitsagentur` (Jobsuche der Bundesagentur für Arbeit), `karriere-nrw`, `adzuna` und `personio`. Eine Quelle wird abgefragt, wenn sie aktiv ist, den Typ „API“ hat und ihre ID einen Adapter besitzt; alle anderen aktiven Quellen nennt der Lauf als „noch nicht angebunden“.
 - **Einstellungen je Quelle** (`config`): `days` (Alter der Anzeigen in Tagen, Standard 7), `min_score` (neue Stellen darunter werden nicht aufgenommen), `max_details` (Detailabrufe je Lauf, Standard 40), `limit`, `include_remote`, `exclude_temp_agencies`, `location`, `radius_km`. Ohne eigene Suchbegriffe gelten die Zielpositionen aus dem Suchprofil.
 - **Arbeitsagentur:** je Suchbegriff eine Abfrage im Umkreis und, bei „bundesweite Remote-Stellen“, eine bundesweite Abfrage nach Stellen mit Homeoffice. Zwischen den Abfragen liegt eine kurze Pause. Details werden nur für Stellen geladen, die noch nicht gespeichert sind.
 - **Dubletten:** Gleiche Kennung oder gleiche Adresse der Anzeige gilt als dieselbe Stelle. Übernommene Stellen aus dem bisherigen Jobradar behalten Status, Notiz und Punkte.

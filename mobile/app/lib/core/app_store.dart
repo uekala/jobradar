@@ -3,19 +3,27 @@ import 'package:flutter/foundation.dart';
 import 'api.dart';
 import 'models.dart';
 import 'pairing_payload.dart';
+import 'phone_notices.dart';
 import 'session_store.dart';
 
 typedef ApiFactory = JobradarApi Function(String serverUrl, String? token);
 
 /// Hält Kopplung, Stellen und Übersicht und reicht Änderungen an den Server weiter.
 class AppStore extends ChangeNotifier {
-  AppStore({required this.sessionStore, ApiFactory? apiFactory})
-    : _apiFactory =
-          apiFactory ??
-          ((serverUrl, token) =>
-              HttpJobradarApi(serverUrl: serverUrl, token: token));
+  AppStore({
+    required this.sessionStore,
+    ApiFactory? apiFactory,
+    PhoneNotices? notices,
+  }) : notices = notices ?? PhoneNotices(),
+       _apiFactory =
+           apiFactory ??
+           ((serverUrl, token) =>
+               HttpJobradarApi(serverUrl: serverUrl, token: token));
 
   final SessionStore sessionStore;
+
+  /// Mitteilungen, die dieses Handy selbst zeigt.
+  final PhoneNotices notices;
   final ApiFactory _apiFactory;
 
   Session? session;
@@ -58,6 +66,7 @@ class AppStore extends ChangeNotifier {
     } on Object {
       session = null;
     }
+    await notices.load();
     ready = true;
     notifyListeners();
     if (paired) await refresh();
@@ -96,8 +105,33 @@ class AppStore extends ChangeNotifier {
     await sessionStore.write(updated);
     session = updated;
     _api = null;
+    await notices.setUrl(updated.serverUrl);
     notifyListeners();
     await refresh();
+  }
+
+  /// Schaltet die Mitteilungen dieses Handys um. Gibt einen Hinweis zurück, wenn
+  /// es nicht geklappt hat.
+  Future<String?> setNotices(bool enabled) async {
+    final current = session;
+    if (current == null) return null;
+    try {
+      final answer = await guard((api) => api.switchNotices(enabled));
+      if (enabled) {
+        await notices.turnOn(
+          url: current.serverUrl,
+          token: str(answer['token']),
+          after: intOf(answer['after']),
+        );
+      } else {
+        await notices.turnOff();
+      }
+      return null;
+    } on ApiException catch (e) {
+      return e.status == 404 || e.status == 405
+          ? 'Dieser Jobradar-Server kann das noch nicht. Aktualisiere ihn auf 0.11.0 oder neuer.'
+          : e.message;
+    }
   }
 
   Future<void> unpair() async {
@@ -112,6 +146,8 @@ class AppStore extends ChangeNotifier {
 
   Future<void> _forget({String? notice}) async {
     await sessionStore.clear();
+    // Mit der Kopplung endet am Server auch der Schlüssel für Mitteilungen.
+    await notices.turnOff();
     session = null;
     _api = null;
     overview = <String, dynamic>{};

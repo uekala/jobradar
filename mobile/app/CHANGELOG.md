@@ -1,5 +1,15 @@
 # Änderungen der Handy-App
 
+## 1.1.0
+
+- **Benachrichtigungen von der App selbst**, ohne Home Assistant und ohne fremden Dienst: neue Stellen ab deiner Mindestpunktzahl und gescheiterte Suchläufe. Einschalten unter Einrichtung → Benachrichtigungen. Die App fragt dafür etwa alle 15 Minuten deinen Server, auch wenn sie zu ist.
+- Ein Tipp auf die Meldung öffnet die Stelle, bei mehreren die Liste. „Arten und Töne“ führt zu den Einstellungen von Android. Auf dem Sperrbildschirm steht nur „Neue Mitteilung“.
+- Braucht Jobradar 0.11.0 oder neuer auf dem Server.
+
+## 1.0.1
+
+- service.bund.de steht nicht mehr zur Auswahl; die Seite bietet keinen RSS-Feed mehr an.
+
 ## 1.0.0
 
 - Erste Fassung für Android. Die App koppelt sich per QR-Code mit dem eigenständigen Jobradar (ab Version 0.9.0, Einrichtung → Handy-App) und bekommt ein eigenes Token; das Passwort der Oberfläche steht nie auf dem Handy.

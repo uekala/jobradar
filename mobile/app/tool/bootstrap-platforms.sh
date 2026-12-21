@@ -95,6 +95,7 @@ resource_dir.mkdir(parents=True, exist_ok=True)
 PY
 
 python3 "$(dirname "${BASH_SOURCE[0]}")/configure-android-manifest.py"
+python3 "$(dirname "${BASH_SOURCE[0]}")/configure-android-notices.py"
 
 echo "Android-Projektdateien wurden erstellt."
 echo "Nächster Schritt: flutter pub get && flutter test"
