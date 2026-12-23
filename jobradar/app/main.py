@@ -158,7 +158,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.12.0",
+    version="0.12.1",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
