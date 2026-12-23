@@ -1,5 +1,9 @@
 # Änderungen der Jobradar-App
 
+## 0.12.1
+
+- Neues Basis-Image mit Python 3.14.11 und aktuellen Debian-Paketen: schließt bekannte Lücken in OpenSSL, glibc und weiteren Systembibliotheken. An den Funktionen ändert sich nichts.
+
 ## 0.12.0
 
 - **Mindestpunkte wirken jetzt auch in der Liste.** Eine einzige verworfene Stelle konnte bisher fast alle anderen um 15 Punkte abwerten, weil dafür jedes Wort der Beschreibung zählte. So standen viele Stellen mit weniger Punkten in der Liste, als bei der Quelle eingestellt ist. Die Lernanpassung vergleicht jetzt nur noch Titel; gegen eine Stelle spricht ein Wort erst, wenn es in zwei verworfenen Titeln steht und nicht zu den eigenen Zielpositionen oder Kenntnissen gehört.
