@@ -12,7 +12,7 @@ def test_salary_and_public_service_grade_are_scored_only_when_known():
     assert evaluate_vacancy(vacancy, profile, []) == (56, False)
 
     lower = {**vacancy, "description": "TVöD EG 9", "salary_max": 65000, "salary_min": None}
-    assert evaluate_vacancy(lower, profile, []) == (24, False)
+    assert evaluate_vacancy(lower, profile, []) == (2, False)
 
 
 def test_unknown_salary_and_tariff_grade_do_not_change_base_score():
@@ -38,18 +38,20 @@ def test_detailed_evaluation_explains_compensation_and_role_matches():
 
     result = evaluate_vacancy_detailed(vacancy, profile, [])
 
-    assert result["score"] == 72
+    assert result["score"] == 80
     assert result["excluded"] is False
     assert [item["label"] for item in result["breakdown"]] == [
         "Grundwert",
-        "Zielpositionen",
+        "Zielposition im Titel",
+        "Kernthemen im Titel",
+        "Zielpositionen im Text",
         "Kenntnisse",
         "Gehaltsziel",
         "Öffentlicher Dienst",
     ]
     assert sum(item["points"] for item in result["breakdown"]) == result["score"]
-    assert result["breakdown"][3]["points"] == 8
-    assert result["breakdown"][4]["points"] == 8
+    assert result["breakdown"][5]["points"] == 8
+    assert result["breakdown"][6]["points"] == 8
 
 
 def test_detailed_evaluation_explains_exclusion_rule():

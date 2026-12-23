@@ -21,7 +21,7 @@ def test_profile_and_rules_contribute_to_match_score():
 
     score, excluded = evaluate_vacancy(vacancy, profile, rules)
     assert excluded is False
-    assert score == 78
+    assert score == 86
 
 
 def test_profile_and_rule_exclusions_reject_vacancy():

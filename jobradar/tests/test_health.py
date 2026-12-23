@@ -50,7 +50,7 @@ def test_database_schema_and_version(tmp_path):
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()
     assert {"schema_meta", "jobs", "runs", "profile", "search_rules"} <= tables
-    assert version["value"] == "6"
+    assert version["value"] == "7"
     assert "job_sources" in tables
     assert "base_score" in {row["name"] for row in connect(str(db_file)).execute("PRAGMA table_info(jobs)")}
 
@@ -255,7 +255,7 @@ def test_existing_version_one_database_is_upgraded_without_data_loss(tmp_path):
         sources = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='job_sources'").fetchone()
     assert job["title"] == "Vorhandene Stelle"
     assert job["status"] == "gemerkt"
-    assert version["value"] == "6"
+    assert version["value"] == "7"
     assert sources is not None
 
 
@@ -319,7 +319,7 @@ def test_existing_version_two_database_adds_base_score_without_data_loss(tmp_pat
     assert job["score"] == 74
     assert job["base_score"] == 74
     assert job["status"] == "gemerkt"
-    assert version["value"] == "6"
+    assert version["value"] == "7"
 
 
 def test_rule_can_be_deleted_and_unknown_rule_returns_404(tmp_path, monkeypatch):
@@ -415,24 +415,26 @@ def test_job_detail_includes_explainable_score_breakdown(tmp_path, monkeypatch):
             "company": "Land NRW",
             "description": "TVöD EG 12",
             "salary_min": 72000,
-            "score": 72,
+            "score": 80,
         })
         assert created.status_code == 201
 
         detail = client.get(f"/api/jobs/{created.json()['id']}")
         assert detail.status_code == 200
         result = detail.json()
-        assert result["score"] == 72
-        assert result["calculated_base_score"] == 72
+        assert result["score"] == 80
+        assert result["calculated_base_score"] == 80
         assert result["learning_adjustment"] == 0
         assert [item["label"] for item in result["score_breakdown"]] == [
             "Grundwert",
-            "Zielpositionen",
+            "Zielposition im Titel",
+            "Kernthemen im Titel",
+            "Zielpositionen im Text",
             "Kenntnisse",
             "Gehaltsziel",
             "Öffentlicher Dienst",
         ]
-        assert sum(item["points"] for item in result["score_breakdown"]) == 72
+        assert sum(item["points"] for item in result["score_breakdown"]) == 80
     finally:
         client.__exit__(None, None, None)
 

@@ -7,7 +7,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -35,6 +34,7 @@ from .backup import (
 )
 from .database import connect, database_is_ready, database_path, initialize_database
 from .importer import imported_details, run_import
+from .listing import posting_key, refresh_jobs, same_place, update_visibility
 from .pairing import (
     PAYLOAD_TYPE,
     PAYLOAD_VERSION,
@@ -123,6 +123,7 @@ async def lifespan(app: FastAPI):
     initialize_database()
     apply_setup_file()
     retire_sources()
+    refresh_stored_jobs()
     if not os.environ.get("SUPERVISOR_TOKEN") and not web_password():
         _LOGGER.warning(
             "Eigenständiger Betrieb ohne JOBRADAR_WEB_PASSWORD: Die Oberfläche ist für jeden offen, der den Port erreicht"
@@ -157,7 +158,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.11.0",
+    version="0.12.0",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -504,7 +505,8 @@ _JOB_ORDER = {
 }
 
 
-_JOB_LIST_COLUMNS = "id,title,company,location,url,source,score,status,published_at,first_seen_at,last_seen_at,updated_at"
+_JOB_LIST_COLUMNS = "id,title,company,location,url,source,score,status,published_at,first_seen_at,last_seen_at,updated_at,hidden"
+_DUPLICATE_COUNT = "(SELECT COUNT(*) FROM jobs d WHERE d.duplicate_of = jobs.id) AS duplicate_count"
 
 
 @app.get("/api/jobs")
@@ -516,10 +518,12 @@ def list_jobs(
     offset: int = Query(default=0, ge=0),
     sort: Literal["score", "neu", "gesehen", "ort", "status"] = "score",
     compact: bool = False,
+    hidden: bool = False,
 ) -> dict[str, Any]:
     # compact lässt Beschreibung, Notizen und Rohdaten weg – die Liste in der Oberfläche braucht sie nicht.
     columns = _JOB_LIST_COLUMNS if compact else "*"
-    clauses: list[str] = []
+    # hidden=true zeigt nur, was ausgeblendet ist: Stellen unter den Mindestpunkten und Dubletten.
+    clauses: list[str] = ["hidden IS NOT NULL" if hidden else "hidden IS NULL"]
     params: list[Any] = []
     if status:
         clauses.append("status = ?")
@@ -531,11 +535,11 @@ def list_jobs(
     if min_score is not None:
         clauses.append("COALESCE(score, 0) >= ?")
         params.append(min_score)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where = f"WHERE {' AND '.join(clauses)}"
     with connect() as db:
         total = db.execute(f"SELECT COUNT(*) FROM jobs {where}", params).fetchone()[0]
         rows = db.execute(
-            f"SELECT {columns} FROM jobs {where} ORDER BY {_JOB_ORDER[sort]} LIMIT ? OFFSET ?",
+            f"SELECT {columns}, {_DUPLICATE_COUNT} FROM jobs {where} ORDER BY {_JOB_ORDER[sort]} LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
     return {"items": [dict(row) for row in rows], "total": total, "limit": limit, "offset": offset}
@@ -556,6 +560,7 @@ def create_job(payload: JobCreate) -> dict[str, Any]:
              data["description"], data["salary_min"], data["salary_max"], data["remote_type"],
              data["score"], data["score"], data["published_at"], now, now, now, now),
         )
+        update_visibility(db)
         row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     return dict(row)
 
@@ -576,6 +581,14 @@ def get_job(job_id: str) -> dict[str, Any]:
             for event in db.execute(
                 "SELECT status, previous, at FROM job_status_events WHERE job_id = ? ORDER BY at, id",
                 (job_id,),
+            ).fetchall()
+        ]
+        job["duplicates"] = [
+            dict(other)
+            for other in db.execute(
+                """SELECT id, title, company, location, url, source, first_seen_at FROM jobs
+                WHERE id != ? AND (duplicate_of = ? OR id = ? OR duplicate_of = ?) ORDER BY first_seen_at DESC, id""",
+                (job_id, job_id, job["duplicate_of"], job["duplicate_of"]),
             ).fetchall()
         ]
     imported = imported_details(job.get("import_json"))
@@ -702,38 +715,9 @@ def update_job(job_id: str, payload: JobPatch) -> dict[str, Any]:
         if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail="Stelle nicht gefunden")
         if "status" in changes:
-            _apply_learning_scores(db)
+            update_visibility(db)
         row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     return dict(row)
-
-
-def _learning_terms(text: str | None) -> set[str]:
-    import re
-    stop = {"und", "oder", "der", "die", "das", "mit", "für", "von", "auf", "the", "and", "with", "senior", "junior"}
-    return {word for word in re.findall(r"[a-zA-ZäöüÄÖÜß0-9+#.-]{3,}", (text or "").lower()) if word not in stop}
-
-
-def _apply_learning_scores(db: Any) -> None:
-    """Berechnet die Punkte neu aus unveränderlichen Basiswerten und ausdrücklichem Feedback."""
-    examples = db.execute(
-        "SELECT title, description, status FROM jobs WHERE status IN ('gemerkt','verworfen')"
-    ).fetchall()
-    positive: set[str] = set()
-    negative: set[str] = set()
-    for example in examples:
-        terms = _learning_terms(f"{example['title'] or ''} {example['description'] or ''}")
-        (positive if example["status"] == "gemerkt" else negative).update(terms)
-    rows = db.execute("SELECT id,title,description,score,base_score,status FROM jobs").fetchall()
-    for row in rows:
-        if row["status"] in ("gemerkt", "verworfen"):
-            continue
-        terms = _learning_terms(f"{row['title'] or ''} {row['description'] or ''}")
-        pos = len(terms & positive)
-        neg = len(terms & negative)
-        adjustment = max(-15, min(15, (pos - neg) * 2))
-        base = row["base_score"] if row["base_score"] is not None else row["score"]
-        if base is not None:
-            db.execute("UPDATE jobs SET score = ? WHERE id = ?", (max(0, min(100, base + adjustment)), row["id"]))
 
 
 @app.get("/api/profile")
@@ -754,6 +738,7 @@ def save_profile(payload: ProfileUpdate) -> dict[str, Any]:
             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at""",
             (json.dumps(payload.data, ensure_ascii=False), updated),
         )
+        refresh_jobs(db)
     return {"data": payload.data, "updated_at": updated}
 
 
@@ -775,6 +760,7 @@ def save_rule(rule_id: str, payload: RuleUpdate) -> dict[str, Any]:
             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at""",
             (rule_id, json.dumps(payload.data, ensure_ascii=False), updated),
         )
+        refresh_jobs(db)
     return {"id": rule_id, "data": payload.data, "updated_at": updated}
 
 
@@ -794,18 +780,20 @@ def overview() -> dict[str, Any]:
     with connect() as db:
         counts = {
             row["status"]: row["count"]
-            for row in db.execute("SELECT status, COUNT(*) AS count FROM jobs GROUP BY status")
+            for row in db.execute("SELECT status, COUNT(*) AS count FROM jobs WHERE hidden IS NULL GROUP BY status")
         }
+        hidden = db.execute("SELECT COUNT(*) FROM jobs WHERE hidden IS NOT NULL").fetchone()[0]
         total = sum(counts.values())
-        average = db.execute("SELECT AVG(score) FROM jobs WHERE score IS NOT NULL").fetchone()[0]
+        average = db.execute("SELECT AVG(score) FROM jobs WHERE score IS NOT NULL AND hidden IS NULL").fetchone()[0]
         latest_run = db.execute(
             "SELECT * FROM runs ORDER BY id DESC LIMIT 1"
         ).fetchone()
         recent_jobs = db.execute(
-            "SELECT id, title, company, location, score, status, first_seen_at FROM jobs ORDER BY first_seen_at DESC LIMIT 5"
+            "SELECT id, title, company, location, score, status, first_seen_at FROM jobs WHERE hidden IS NULL ORDER BY first_seen_at DESC LIMIT 5"
         ).fetchall()
     return {
         "jobs_total": total,
+        "jobs_hidden": hidden,
         "jobs_by_status": counts,
         "average_score": round(average, 1) if average is not None else None,
         "latest_run": dict(latest_run) if latest_run else None,
@@ -964,6 +952,7 @@ def save_source(source_id: str, payload: SourceUpdate) -> dict[str, Any]:
     with connect() as db:
         _check_source(source_id, payload, _with_stored_secrets(db, source_id, payload.config))
         _upsert_source(db, source_id, payload, updated)
+        update_visibility(db)
     return {
         "id": source_id,
         **payload.model_dump(),
@@ -978,6 +967,7 @@ def delete_rule(rule_id: str) -> None:
         cursor = db.execute("DELETE FROM search_rules WHERE id = ?", (rule_id,))
         if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail="Regel nicht gefunden")
+        refresh_jobs(db)
 
 
 @app.delete("/api/sources/{source_id:path}", status_code=204)
@@ -986,6 +976,7 @@ def delete_source(source_id: str) -> None:
         cursor = db.execute("DELETE FROM job_sources WHERE id = ?", (source_id,))
         if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail="Quelle nicht gefunden")
+        update_visibility(db)
 
 
 def _source_settings(source: Any, profile: dict[str, Any]) -> dict[str, Any]:
@@ -1064,28 +1055,10 @@ SOURCE_ADAPTERS: dict[str, Any] = {
 OVERLAPPING_PREFIXES = ("adzuna:", "personio:")
 SEARCHED_LAST = ("adzuna",)
 
-_GENDER = re.compile(r"\((?:[mwdfxgn]|div|all genders?)(?:\s*[/|,*]\s*(?:[mwdfxgn]|div))*\)", re.IGNORECASE)
-_LEGAL_FORM = re.compile(r"\b(?:gmbh|mbh|ag|se|kg|kgaa|ohg|ug|e\.?\s?v|co|und|haftungsbeschränkt)\b\.?", re.IGNORECASE)
-
-
-def _posting_key(title: Any, company: Any) -> tuple[str, str] | None:
-    """Titel und Arbeitgeber ohne Geschlechtsangabe, Rechtsform und Satzzeichen."""
-    def words(text: str) -> str:
-        return " ".join(re.sub(r"[^\w]+", " ", text.casefold()).split())
-    key = words(_GENDER.sub(" ", str(title or ""))), words(_LEGAL_FORM.sub(" ", str(company or "")))
-    return key if all(key) else None
-
-
-def _same_place(first: Any, second: Any) -> bool:
-    """„Krefeld“ und „Krefeld, Nordrhein-Westfalen“ gelten als gleich; fehlt ein Ort, auch."""
-    def city(text: Any) -> str:
-        return re.split(r"[,(/]", str(text or "").casefold())[0].strip()
-    return not city(first) or not city(second) or city(first) == city(second)
-
 
 def _known_posting(db: Any, vacancy: dict[str, Any]) -> Any:
     """Dieselbe Stelle aus einer anderen Quelle, falls eine der beiden Quellen sich überschneidet."""
-    key = _posting_key(vacancy.get("title"), vacancy.get("company"))
+    key = posting_key(vacancy.get("title"), vacancy.get("company"))
     if key is None:
         return None
     prefix = vacancy["id"].split(":", 1)[0] + ":"
@@ -1094,9 +1067,18 @@ def _known_posting(db: Any, vacancy: dict[str, Any]) -> Any:
             continue
         if not vacancy["id"].startswith(OVERLAPPING_PREFIXES) and not row["id"].startswith(OVERLAPPING_PREFIXES):
             continue
-        if _posting_key(row["title"], row["company"]) == key and _same_place(row["location"], vacancy.get("location")):
+        if posting_key(row["title"], row["company"]) == key and same_place(row["location"], vacancy.get("location")):
             return row
     return None
+
+
+def _is_new_posting(db: Any, job_id: str, started: str) -> bool:
+    row = db.execute(
+        """SELECT hidden, (SELECT MIN(d.first_seen_at) FROM jobs d WHERE d.duplicate_of = jobs.id) AS earliest
+        FROM jobs WHERE id = ?""",
+        (job_id,),
+    ).fetchone()
+    return row["hidden"] is None and (row["earliest"] is None or row["earliest"] >= started)
 
 
 # Quellen, die es nicht mehr gibt: ID -> Grund für das Protokoll
@@ -1123,6 +1105,20 @@ def retire_sources() -> list[str]:
                 retired.append(source_id)
                 _LOGGER.warning("Quelle „%s“ ausgeschaltet: %s", source_id, reason)
     return retired
+
+
+def refresh_stored_jobs() -> None:
+    """Bewertet beim Start gespeicherte Stellen neu, damit eine geänderte Bewertung sofort gilt. Wirft nie."""
+    try:
+        with connect() as db:
+            counts = refresh_jobs(db)
+    except Exception as err:  # die Stellen behalten dann ihre bisherigen Punkte
+        _LOGGER.error("Neubewertung beim Start fehlgeschlagen: %s", err)
+        return
+    _LOGGER.info(
+        "Stellen neu bewertet; ausgeblendet: %s unter den Mindestpunkten, %s Dubletten",
+        counts["punkte"], counts["dublette"],
+    )
 
 
 # ---------- Einrichtungsdatei ----------
@@ -1250,7 +1246,6 @@ def _search_run(trigger: str) -> dict[str, Any]:
         run_id = cursor.lastrowid
 
     found_total = 0
-    new_total = 0
     new_ids: list[str] = []
     errors: list[str] = []
     supported_sources = [
@@ -1298,7 +1293,6 @@ def _search_run(trigger: str) -> dict[str, Any]:
                         if score < min_score:
                             continue
                         found_total += 1
-                        new_total += 1
                         new_ids.append(vacancy["id"])
                         known_ids.add(vacancy["id"])
                         db.execute(
@@ -1340,7 +1334,10 @@ def _search_run(trigger: str) -> dict[str, Any]:
             errors.append(f"{source['name']}: {exc}")
 
     with connect() as db:
-        _apply_learning_scores(db)
+        refresh_jobs(db)
+        # Neu ist nur, was in der Liste steht und nicht bloß eine schon bekannte Stelle erneut ausschreibt.
+        new_ids = [job_id for job_id in new_ids if _is_new_posting(db, job_id, started)]
+    new_total = len(new_ids)
 
     status = "failed" if errors and found_total == 0 else ("partial" if errors or skipped_sources else "success")
     error_summary = "; ".join(errors)[:2000] if errors else None

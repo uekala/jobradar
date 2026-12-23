@@ -98,4 +98,4 @@ def test_title_only_rules_ignore_the_description():
     trainee = {"title": "Ausbildung Fachinformatiker", "description": ""}
     assert evaluate_vacancy(trainee, {}, [exclude])[1] is True
     junior = {"title": "1st Level Support", "description": ""}
-    assert evaluate_vacancy(junior, {}, [rule])[0] == score_plain - 25
+    assert evaluate_vacancy(junior, {}, [rule])[0] == evaluate_vacancy(junior, {}, [])[0] - 25
