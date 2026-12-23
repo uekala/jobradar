@@ -2,11 +2,56 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Any
+
+BASE_POINTS = 30
+# Der Titel sagt am zuverlässigsten, worum es in einer Stelle geht; Beschreibungen nennen
+# Zielpositionen und Kenntnisse oft nur nebenbei.
+TITLE_ROLE_POINTS, TITLE_ROLE_EXTRA, TITLE_ROLE_MAX = 20, 4, 28
+TEXT_ROLE_POINTS, TEXT_ROLE_MAX = 4, 8
+TITLE_SKILL_POINTS, TITLE_SKILL_MAX = 10, 20
+TEXT_SKILL_POINTS, TEXT_SKILL_MAX = 4, 28
+RELATED_TITLE_POINTS = 10
+GRADE_REACHED, GRADE_ONE_BELOW, GRADE_FAR_BELOW = 8, -15, -30
+
+# Andere Schreibweisen derselben Tätigkeit, angewendet auf den schon vereinheitlichten Text.
+_ALIASES = (
+    (re.compile(r"\bsystems? administrator"), "systemadministrator"),
+    (re.compile(r"\bsystems? engineer"), "systemingenieur"),
+    (re.compile(r"\b(?:it )?infrastru(?:cture|ktur) engineer"), "it infrastruktur engineer"),
+)
+# „OpenShift Administrator“: eine Kenntnis im Titel zusammen mit einem dieser Wörter ist eine Zielposition.
+_JOB_WORD = re.compile(r"administrator|\badmin\b|engineer|ingenieur|architekt|\barchitect|spezialist|specialist")
+# Verwandte Tätigkeiten, die das Profil nicht wörtlich nennt, z. B. „Netzwerkadministrator“.
+_RELATED = re.compile(r"administrat|\badmin\b|\bengineer|devops|infrastruktur|infrastructure")
+
+_EG = re.compile(r"\b(?:eg|entgeltgruppe)\s*(\d{1,2})\s*[a-c]?\b(?:\s*(?:-|–|/|bis)\s*(?:eg|e)?\s*(\d{1,2})\s*[a-c]?\b)?")
+_E = re.compile(r"\be\s?(\d{1,2})\s?[a-c]?\b(?:\s*(?:-|–|/|bis)\s*(?:eg|e)?\s*(\d{1,2})\s*[a-c]?\b)?")
+_TARIFF = re.compile(r"\btv[\s-]?(?:öd|l|h|v)\b|tarifvertrag|entgelt")
 
 
 def _text(value: Any) -> str:
     return str(value or "").casefold()
+
+
+def _normalized(value: Any) -> str:
+    """Vereinheitlicht Bindestriche, Schrägstriche und Leerzeichen, damit „IT-Administrator“ = „IT Administrator“."""
+    text = " ".join(re.sub(r"[-‐‑–—/_:*|]+", " ", _text(value)).split())
+    for pattern, replacement in _ALIASES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+@lru_cache(maxsize=1024)
+def _pattern(term: str) -> re.Pattern[str]:
+    words = _normalized(term).split()
+    # Mehrteilige Begriffe beginnen an einer Wortgrenze, sonst fände „IT-Administrator“ auch „mit Administrator“.
+    return re.compile((r"(?<!\w)" if len(words) > 1 else "") + " ?".join(re.escape(word) for word in words))
+
+
+def _matches(terms: list[str], text: str) -> list[str]:
+    return [term for term in terms if _pattern(term).search(text)]
 
 
 def _terms(value: Any) -> list[str]:
@@ -17,9 +62,18 @@ def _terms(value: Any) -> list[str]:
     return []
 
 
-def _eg_level(value: str) -> int | None:
-    match = re.search(r"\b(?:eg|e)\s*(\d{1,2})\b", value.casefold())
-    return int(match.group(1)) if match else None
+def _eg_level(value: Any) -> int | None:
+    """Höchste genannte Entgeltgruppe; bei „EG 9b bis EG 11“ zählt, was erreichbar ist."""
+    text = _text(value)
+    found = _EG.findall(text)
+    if _TARIFF.search(text):
+        found += _E.findall(text)
+    levels = [int(number) for pair in found for number in pair if number and 1 <= int(number) <= 15]
+    return max(levels) if levels else None
+
+
+def _listed(matches: list[str]) -> str:
+    return f"{len(matches)} Treffer: {', '.join(matches) if matches else 'keine'}"
 
 
 def evaluate_vacancy_detailed(
@@ -32,17 +86,30 @@ def evaluate_vacancy_detailed(
     if excluded_by:
         return {"score": 0, "excluded": True, "base_score": 0, "breakdown": [{"label": "Unternehmens-Ausschluss", "points": 0, "detail": excluded_by}]}
 
-    roles = _terms(profile.get("roles"))
-    skills = _terms(profile.get("skills"))
-    role_matches = [term for term in roles if term.casefold() in haystack]
-    skill_matches = [term for term in skills if term.casefold() in haystack]
-    role_points = min(40, len(role_matches) * 12)
-    skill_points = min(24, len(skill_matches) * 4)
-    score = 40 + role_points + skill_points
+    title = _normalized(vacancy.get("title"))
+    body = " ".join(_normalized(vacancy.get(key)) for key in ("company", "location", "description"))
+    roles, skills = _terms(profile.get("roles")), _terms(profile.get("skills"))
+    title_skills = _matches(skills, title)
+    title_roles = _matches(roles, title)
+    if not title_roles and title_skills and _JOB_WORD.search(title):
+        title_roles = [f"Kernthema {title_skills[0]}"]
+    text_roles = [term for term in _matches(roles, body) if term not in title_roles]
+    text_skills = _matches(skills, f"{title} {body}")
+
+    title_role_points = min(TITLE_ROLE_MAX, TITLE_ROLE_POINTS + (len(title_roles) - 1) * TITLE_ROLE_EXTRA) if title_roles else 0
+    title_detail = _listed(title_roles)
+    if not title_roles and (related := _RELATED.search(title)):
+        title_role_points, title_detail = RELATED_TITLE_POINTS, f"Verwandte Tätigkeit: {related.group()}"
+    title_skill_points = min(TITLE_SKILL_MAX, len(title_skills) * TITLE_SKILL_POINTS)
+    text_role_points = min(TEXT_ROLE_MAX, len(text_roles) * TEXT_ROLE_POINTS)
+    text_skill_points = min(TEXT_SKILL_MAX, len(text_skills) * TEXT_SKILL_POINTS)
+    score = BASE_POINTS + title_role_points + title_skill_points + text_role_points + text_skill_points
     breakdown = [
-        {"label": "Grundwert", "points": 40, "detail": "Startwert jeder nicht ausgeschlossenen Anzeige"},
-        {"label": "Zielpositionen", "points": role_points, "detail": f"{len(role_matches)} Treffer: {', '.join(role_matches) if role_matches else 'keine'}"},
-        {"label": "Kenntnisse", "points": skill_points, "detail": f"{len(skill_matches)} Treffer: {', '.join(skill_matches) if skill_matches else 'keine'}"},
+        {"label": "Grundwert", "points": BASE_POINTS, "detail": "Startwert jeder nicht ausgeschlossenen Anzeige"},
+        {"label": "Zielposition im Titel", "points": title_role_points, "detail": title_detail},
+        {"label": "Kernthemen im Titel", "points": title_skill_points, "detail": _listed(title_skills)},
+        {"label": "Zielpositionen im Text", "points": text_role_points, "detail": _listed(text_roles)},
+        {"label": "Kenntnisse", "points": text_skill_points, "detail": _listed(text_skills)},
     ]
 
     target_salary = profile.get("salary_min")
@@ -57,12 +124,16 @@ def evaluate_vacancy_detailed(
     score += salary_points
     breakdown.append({"label": "Gehaltsziel", "points": salary_points, "detail": salary_detail})
 
-    target_grade = _eg_level(_text(profile.get("public_service_minimum")))
-    vacancy_grade = _eg_level(haystack)
+    # Das Ziel steht oft ohne Tarif im Profil („E 11“), daher wird er hier ergänzt.
+    target = profile.get("public_service_minimum")
+    target_grade = _eg_level(f"entgelt {target}") if target else None
+    # Nennt schon der Titel eine Entgeltgruppe, gilt sie; im Text können auch andere Stellen gemeint sein.
+    vacancy_grade = _eg_level(f"entgelt {_text(vacancy.get('title'))}") or _eg_level(haystack)
     grade_points = 0
     grade_detail = "Keine vergleichbare Entgeltgruppe erkannt – neutral"
     if target_grade is not None and vacancy_grade is not None:
-        grade_points = 8 if vacancy_grade >= target_grade else -8
+        missing = target_grade - vacancy_grade
+        grade_points = GRADE_REACHED if missing <= 0 else GRADE_ONE_BELOW if missing == 1 else GRADE_FAR_BELOW
         grade_detail = f"Erkannte EG {vacancy_grade}, Ziel EG {target_grade}"
     score += grade_points
     breakdown.append({"label": "Öffentlicher Dienst", "points": grade_points, "detail": grade_detail})
@@ -86,6 +157,8 @@ def evaluate_vacancy_detailed(
         breakdown.append({"label": str(data.get("name") or rule.get("id") or "Bewertungsregel"), "points": points, "detail": f"{category}: {', '.join(matches)}"})
 
     base_score = max(0, min(100, round(score)))
+    if base_score != score:
+        breakdown.append({"label": "Begrenzung", "points": base_score - score, "detail": "Punkte liegen immer zwischen 0 und 100"})
     return {"score": base_score, "base_score": base_score, "excluded": False, "breakdown": breakdown}
 
 

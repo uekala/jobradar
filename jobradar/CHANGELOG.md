@@ -1,5 +1,15 @@
 # Änderungen der Jobradar-App
 
+## 0.12.0
+
+- **Mindestpunkte wirken jetzt auch in der Liste.** Eine einzige verworfene Stelle konnte bisher fast alle anderen um 15 Punkte abwerten, weil dafür jedes Wort der Beschreibung zählte. So standen viele Stellen mit weniger Punkten in der Liste, als bei der Quelle eingestellt ist. Die Lernanpassung vergleicht jetzt nur noch Titel; gegen eine Stelle spricht ein Wort erst, wenn es in zwei verworfenen Titeln steht und nicht zu den eigenen Zielpositionen oder Kenntnissen gehört.
+- Neue Stellen unter den Mindestpunkten ihrer Quelle werden ausgeblendet, nicht gelöscht. Unter „Alle Status“ gibt es dafür die Auswahl „Ausgeblendet“. Gemerktes, Beworbenes und Entschiedenes bleibt immer sichtbar.
+- **Dubletten zusammengefasst.** Gleicher Titel, Arbeitgeber und Ort ergeben einen Eintrag; die übrigen Anzeigen stehen mit Link in der Einzelansicht. Eine erneut ausgeschriebene Stelle, die du schon verworfen oder beworben hast, taucht nicht wieder als neu auf. Gleiche Stellen an verschiedenen Orten bleiben getrennt.
+- **Neue Bewertung.** Zielposition und Kernthemen im Titel zählen deutlich mehr als Erwähnungen in der Beschreibung. „Linux Administrator“ und „Linux-Administrator“ gelten als gleich, ebenso „System Engineer“ und „Systemingenieur“; eine Kenntnis im Titel wie bei „OpenShift Administrator“ zählt als Zielposition.
+- Entgeltgruppen wie „EG 9a“, „E 11 TV-L“ und Spannen („EG 9b bis EG 11“) werden erkannt. Liegt eine Stelle eine Gruppe unter dem Ziel, kostet das 15 Punkte, darunter 30 (bisher 8).
+- Gespeicherte Stellen aus Suchquellen werden beim Start, nach jedem Suchlauf und nach Änderungen an Profil oder Regeln neu bewertet. Übernommene und von Hand angelegte Stellen behalten ihre Punkte.
+- Schnittstelle: `GET /api/jobs` liefert nur Sichtbares, mit `hidden=true` nur Ausgeblendetes; neu sind `hidden`, `duplicate_count` und in der Einzelansicht `duplicates`. Datenbankschema 7; vor der Umstellung entsteht wie immer ein Backup.
+
 ## 0.11.0
 
 - **Benachrichtigungen direkt von der Handy-App.** Ist der Schalter in der App an (Einrichtung → Benachrichtigungen, ab App 1.1.0), zeigt sie neue Stellen und gescheiterte Suchläufe selbst. Home Assistant und ein fremder Dienst sind nicht beteiligt. Solange ein Handy selbst meldet, schickt Jobradar dasselbe nicht mehr an `notify_service`; hat sich drei Tage keines gemeldet, übernimmt wieder Home Assistant. Es gilt weiter `notify_min_score`.
