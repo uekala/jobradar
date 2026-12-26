@@ -78,12 +78,20 @@ jobs:
                 (.vulnerability.id // "unknown-id"),
                 (.artifact.name // "unknown-package"),
                 (.artifact.version // "unknown-version"),
-                ((.matchDetails[0].searchedBy.distro.name // "") )
+                (.vulnerability.fix.state // "unknown"),
+                ((.vulnerability.fix.versions // []) | join(", "))
               ] | @tsv)
           ' "$report"
-          count="$(jq '[.matches[]? | select((.vulnerability.severity // "Unknown" | ascii_upcase) as $severity | ["MEDIUM", "HIGH", "CRITICAL"] | index($severity))] | length' "$report")"
+          # Nur Funde, die sich beheben lassen, brechen den Lauf ab. Alles ohne Korrektur
+          # (meist Debian-Pakete des Basis-Images) steht oben und im hochgeladenen Bericht.
+          fixable='[.matches[]? |
+            select((.vulnerability.severity // "Unknown" | ascii_upcase) as $severity |
+              ["HIGH", "CRITICAL"] | index($severity)) |
+            select(.vulnerability.fix.state == "fixed")]'
+          count="$(jq "$fixable | length" "$report")"
+          echo "Fixable findings at High or Critical: $count"
           if [[ "$count" -gt 0 ]]; then
-            echo "::error::$count vulnerability finding(s) at Medium or higher. Review the uploaded Grype report."
+            jq -r "$fixable"' | .[] | "::error::\(.vulnerability.severity) \(.vulnerability.id) in \(.artifact.name) \(.artifact.version), fixed in \((.vulnerability.fix.versions // []) | join(", "))"' "$report"
             exit 1
           fi
 

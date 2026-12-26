@@ -73,7 +73,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Install pinned lock compiler
         run: python -m pip install --disable-pip-version-check "pip-tools==7.6.2"
       - name: Compile SHA-256 locked runtime dependencies
@@ -133,7 +133,7 @@ jobs:
         run: |
           docker run --rm --platform linux/arm64 \
             -v "$PWD/jobradar/requirements.lock:/tmp/requirements.lock:ro" \
-            python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
+            python:3.14-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76 \
             python -m pip install --disable-pip-version-check --no-cache-dir --require-hashes -r /tmp/requirements.lock
       - name: Upload generated lockfile
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
