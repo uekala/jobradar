@@ -1,5 +1,14 @@
 # Änderungen der Jobradar-App
 
+## 0.12.2
+
+- Behoben: Ließ sich die Beschreibung einer neuen Stelle der Arbeitsagentur einmal nicht laden, blieb die Stelle dauerhaft ohne Beschreibung und mit zu wenig Punkten. Der Abruf wird jetzt beim nächsten Suchlauf nachgeholt, solange die Anzeige in den Treffern steht.
+- Behoben: Scheiterten bei der Arbeitsagentur einzelne Suchbegriffe oder Beschreibungen, meldete der Suchlauf trotzdem „Erfolgreich“. Er heißt dann „Teilweise erfolgreich“ und nennt den Grund.
+- Behoben: Bei Karriere.NRW verwarf ein einzelner Fehler alle Treffer der Quelle. Betroffene Stellen werden jetzt übersprungen und im Suchlauf genannt.
+- Arbeitsagentur: Je Suchbegriff werden bis zu 150 statt 50 Treffer gelesen.
+- Behoben: Ein durch einen Neustart unterbrochener Suchlauf blieb für immer auf „Läuft“ stehen. Er gilt jetzt als fehlgeschlagen.
+- Schnittstelle: `PATCH /api/jobs/{id}` mit `null` in einem Feld ändert dieses Feld nicht mehr; `status: null` neben einer Notiz ergab bisher einen Serverfehler.
+
 ## 0.12.1
 
 - Neues Basis-Image mit Python 3.14.11 und aktuellen Debian-Paketen: schließt bekannte Lücken in OpenSSL, glibc und weiteren Systembibliotheken. An den Funktionen ändert sich nichts.

@@ -3,7 +3,7 @@
 Die Schnittstelle ist öffentlich und frei nutzbar; Doku aus der Community:
 https://jobsuche.api.bund.dev/
 
-Die Anfragen bleiben zurückhaltend: eine Suchanfrage je Begriff (plus eine für
+Die Anfragen bleiben zurückhaltend: höchstens drei Trefferseiten je Begriff (ebenso für
 die bundesweite Homeoffice-Suche), eine kurze Pause zwischen den Anfragen und
 eine begrenzte Zahl an Detailanfragen je Lauf.
 """
@@ -19,6 +19,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from . import Vacancies
+
 BASE_URL = "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service"
 DETAIL_PAGE = "https://www.arbeitsagentur.de/jobsuche/jobdetail/"
 # Mehrere bekannte Pfade: Die Bundesagentur hat sie über die Jahre geändert.
@@ -31,6 +33,8 @@ HEADERS = {
 }
 PAUSE_SECONDS = 0.3
 DESCRIPTION_LIMIT = 6000
+PAGE_SIZE = 50
+MAX_PAGES = 3
 
 # v4 nennt die Referenznummer refnr, v6 referenznummer.
 ID_KEYS = ("refnr", "referenznummer", "referenzNummer")
@@ -273,13 +277,19 @@ class _Client:
         self._search_path: str | None = None
         self._details_available = True
         self._detail_misses = 0
+        self.details_failed = 0
+        self.detail_error = ""
 
-    def search(self, params: dict[str, Any], remote: bool) -> list[dict[str, Any]]:
+    def search(self, params: dict[str, Any], remote: bool) -> tuple[list[dict[str, Any]], bool]:
+        """Eine Trefferseite und ob danach noch eine kommt."""
         # Der zuletzt erfolgreiche Pfad kommt zuerst, die anderen sind Ausweichwege.
         paths = list(SEARCH_PATHS)
         if self._search_path in paths:
             paths.remove(self._search_path)
             paths.insert(0, self._search_path)
+            if params["page"] > 1:
+                # Folgeseiten nur vom selben Weg, sonst passen sie nicht zur ersten Seite.
+                paths = paths[:1]
         last_error: Exception | None = None
         for path in paths:
             try:
@@ -300,7 +310,9 @@ class _Client:
             if remote:
                 # Bundesweite Homeoffice-Suche: Stellen ohne Homeoffice gehören nicht hierher.
                 vacancies = [v for v in vacancies if v["remote_type"]]
-            return vacancies
+            total = total_hits(data)
+            more = len(items) >= params["size"] and (not total or params["page"] * params["size"] < total)
+            return vacancies, more
         self._search_path = None
         raise ArbeitsagenturError(f"Kein Suchpfad erreichbar ({last_error})")
 
@@ -314,9 +326,12 @@ class _Client:
             except HttpStatusError as err:
                 if err.path_problem:
                     continue
-                return False
-            except ArbeitsagenturError:
-                return False
+                if err.status == 429:
+                    # Abruflimit erreicht: In diesem Lauf nicht weiter anfragen.
+                    self._details_available = False
+                return self._detail_failed(f"HTTP {err.status}")
+            except ArbeitsagenturError as err:
+                return self._detail_failed(str(err))
             self._pause(PAUSE_SECONDS)
             if isinstance(data, dict):
                 self._detail_misses = 0
@@ -326,6 +341,12 @@ class _Client:
         self._detail_misses += 1
         if self._detail_misses >= 3:
             self._details_available = False
+            return self._detail_failed("drei Abrufe hintereinander ohne Treffer")
+        return False
+
+    def _detail_failed(self, reason: str) -> bool:
+        self.details_failed += 1
+        self.detail_error = reason
         return False
 
 
@@ -341,12 +362,12 @@ def search_vacancies(
     exclude_temp_agencies: bool = False,
     known_ids: set[str] | None = None,
     today: date | None = None,
-) -> list[dict[str, Any]]:
+) -> Vacancies:
     """Sucht Stellen für alle Begriffe und lädt Details zu unbekannten.
 
     ``known_ids`` sind IDs bereits gespeicherter Stellen; ihre Details werden
     nicht erneut abgefragt. Eine einzelne scheiternde Suche hält die anderen
-    nicht auf; scheitern alle Suchen, wird der Fehler geworfen.
+    nicht auf und steht in ``warnings``; scheitern alle Suchen, wird der Fehler geworfen.
     """
     normalized_terms = [term.strip() for term in terms if term and term.strip()]
     if not normalized_terms:
@@ -371,7 +392,7 @@ def search_vacancies(
             "was": term,
             "angebotsart": 1,
             "page": 1,
-            "size": 50,
+            "size": PAGE_SIZE,
             "veroeffentlichtseit": days,
         }
         if remote:
@@ -382,16 +403,21 @@ def search_vacancies(
                 params["umkreis"] = int(radius_km)
         if exclude_temp_agencies:
             params["zeitarbeit"] = "false"
-        try:
-            vacancies = client.search(params, remote)
-        except ArbeitsagenturError as err:
-            errors.append(f"{term}: {err}")
-            continue
-        succeeded += 1
-        for vacancy in vacancies:
-            if _too_old(vacancy["published_at"], days, today):
-                continue
-            found.setdefault(vacancy["id"], vacancy)
+        for page in range(1, MAX_PAGES + 1):
+            try:
+                vacancies, more = client.search({**params, "page": page}, remote)
+            except ArbeitsagenturError as err:
+                # Was die Seiten davor geliefert haben, bleibt.
+                errors.append(f"{term}{f' (Seite {page})' if page > 1 else ''}: {err}")
+                break
+            if page == 1:
+                succeeded += 1
+            for vacancy in vacancies:
+                if _too_old(vacancy["published_at"], days, today):
+                    continue
+                found.setdefault(vacancy["id"], vacancy)
+            if not more:
+                break
     if searches and succeeded == 0:
         raise ArbeitsagenturError("; ".join(errors)[:500])
 
@@ -407,4 +433,6 @@ def search_vacancies(
         client.load_details(vacancy)
     for vacancy in ordered:
         vacancy.pop("refnr", None)
-    return ordered
+    if client.details_failed:
+        errors.append(f"Beschreibungen unvollständig, nächster Versuch beim nächsten Lauf ({client.detail_error})")
+    return Vacancies(ordered, errors)

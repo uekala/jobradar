@@ -123,6 +123,7 @@ async def lifespan(app: FastAPI):
     initialize_database()
     apply_setup_file()
     retire_sources()
+    close_interrupted_runs()
     refresh_stored_jobs()
     if not os.environ.get("SUPERVISOR_TOKEN") and not web_password():
         _LOGGER.warning(
@@ -158,7 +159,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.12.1",
+    version="0.12.2",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -694,7 +695,9 @@ def update_job(job_id: str, payload: JobPatch) -> dict[str, Any]:
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status_code=400, detail="Keine Änderungen übergeben")
-    if all(value is None for value in changes.values()):
+    # null heißt „unverändert“: Leere Werte dürfen nie in Status, Notiz oder Punkte gelangen.
+    changes = {key: value for key, value in changes.items() if value is not None}
+    if not changes:
         raise HTTPException(status_code=400, detail="Änderungswerte dürfen nicht null sein")
     now = now_iso()
     changes["updated_at"] = now
@@ -1072,6 +1075,16 @@ def _known_posting(db: Any, vacancy: dict[str, Any]) -> Any:
     return None
 
 
+def _ids_with_details(db: Any) -> set[str]:
+    """Stellen, deren Einzelheiten schon da sind. Scheiterte der Abruf, wird er beim nächsten Lauf nachgeholt."""
+    return {
+        row["id"] for row in db.execute(
+            """SELECT id FROM jobs WHERE COALESCE(description, '') != '' OR imported_score IS NOT NULL
+            OR (json_valid(raw_json) AND json_type(raw_json, '$.details') IS NOT NULL)"""
+        )
+    }
+
+
 def _is_new_posting(db: Any, job_id: str, started: str) -> bool:
     row = db.execute(
         """SELECT hidden, (SELECT MIN(d.first_seen_at) FROM jobs d WHERE d.duplicate_of = jobs.id) AS earliest
@@ -1105,6 +1118,17 @@ def retire_sources() -> list[str]:
                 retired.append(source_id)
                 _LOGGER.warning("Quelle „%s“ ausgeschaltet: %s", source_id, reason)
     return retired
+
+
+def close_interrupted_runs() -> None:
+    """Schließt Suchläufe ab, die ein Neustart unterbrochen hat; sonst stünden sie für immer auf „läuft“."""
+    with connect() as db:
+        cursor = db.execute(
+            "UPDATE runs SET status = 'failed', finished_at = ?, error_summary = ? WHERE status = 'running'",
+            (now_iso(), "Durch einen Neustart abgebrochen"),
+        )
+        if cursor.rowcount:
+            _LOGGER.warning("%s unterbrochene Suchläufe als fehlgeschlagen vermerkt", cursor.rowcount)
 
 
 def refresh_stored_jobs() -> None:
@@ -1235,7 +1259,7 @@ def _search_run(trigger: str) -> dict[str, Any]:
         sources = db.execute(
             "SELECT * FROM job_sources WHERE enabled = 1 ORDER BY name COLLATE NOCASE"
         ).fetchall()
-        known_ids = {row["id"] for row in db.execute("SELECT id FROM jobs")}
+        known_ids = _ids_with_details(db)
 
     started = now_iso()
     with connect() as db:
@@ -1314,14 +1338,18 @@ def _search_run(trigger: str) -> dict[str, Any]:
                         found_total += 1
                         # Ein Treffer ohne Details (schon bekannt, daher nicht erneut abgefragt)
                         # darf die gespeicherte Beschreibung nicht löschen, die Punkte nicht senken.
-                        if vacancy.get("description"):
+                        # Auch Einzelheiten ohne Beschreibung zählen, sonst würden sie täglich neu abgefragt.
+                        if vacancy.get("description") or "details" in (vacancy.get("raw") or {}):
                             db.execute(
                                 """UPDATE jobs SET title=?,company=?,location=?,url=?,source=?,description=?,
+                                salary_min=COALESCE(?,salary_min),salary_max=COALESCE(?,salary_max),
+                                remote_type=COALESCE(?,remote_type),
                                 base_score=?,score=CASE WHEN status IN ('gemerkt','verworfen') THEN score ELSE ? END,
                                 published_at=?,last_seen_at=?,updated_at=?,raw_json=? WHERE id=?""",
                                 (
                                     vacancy["title"], vacancy.get("company"), vacancy.get("location"),
-                                    vacancy.get("url"), vacancy.get("source"), vacancy["description"],
+                                    vacancy.get("url"), vacancy.get("source"), vacancy.get("description") or "",
+                                    vacancy.get("salary_min"), vacancy.get("salary_max"), vacancy.get("remote_type"),
                                     score, score, vacancy.get("published_at"), now, now,
                                     json.dumps(vacancy.get("raw", {}), ensure_ascii=False), vacancy["id"],
                                 ),
