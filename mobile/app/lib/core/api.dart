@@ -22,6 +22,9 @@ abstract interface class JobradarApi {
   /// Alle Stellen in Kurzform, in der gewünschten Sortierung.
   Future<List<Json>> jobs(String sort);
 
+  /// Was der Server ausgeblendet hat, in Kurzform. Leer bei Servern vor 0.12.0.
+  Future<List<Json>> hiddenJobs(String sort);
+
   /// Stellen eines Status, zuletzt geänderte zuerst.
   Future<List<Json>> jobsWithStatus(String status);
 
@@ -93,13 +96,22 @@ class HttpJobradarApi implements JobradarApi {
   Future<Json> overview() async => jsonOf(await _send('GET', '/api/overview'));
 
   @override
-  Future<List<Json>> jobs(String sort) async {
+  Future<List<Json>> jobs(String sort) => _allJobs(sort);
+
+  @override
+  Future<List<Json>> hiddenJobs(String sort) async => <Json>[
+    // Ältere Server kennen den Parameter nicht und liefern einfach alles.
+    for (final job in await _allJobs(sort, hidden: true))
+      if (str(job['hidden']).isNotEmpty) job,
+  ];
+
+  Future<List<Json>> _allJobs(String sort, {bool hidden = false}) async {
     final all = <Json>[];
     for (var offset = 0; offset < 5000; offset += _pageSize) {
       final page = jsonOf(
         await _send(
           'GET',
-          '/api/jobs?compact=true&limit=$_pageSize&offset=$offset&sort=${Uri.encodeQueryComponent(sort)}',
+          '/api/jobs?compact=true&limit=$_pageSize&offset=$offset&sort=${Uri.encodeQueryComponent(sort)}${hidden ? '&hidden=true' : ''}',
         ),
       );
       final items = jsonList(page['items']);

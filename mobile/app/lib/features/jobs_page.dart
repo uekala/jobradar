@@ -28,10 +28,11 @@ class _JobsPageState extends State<JobsPage> {
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
+    final hidden = _status == hiddenFilter;
     final shown = filterJobs(
-      store.jobs,
+      hidden ? store.hiddenJobs : store.jobs,
       query: _search.text,
-      status: _status,
+      status: hidden ? '' : _status,
       minScore: _minScore,
     );
     final filtered =
@@ -47,7 +48,9 @@ class _JobsPageState extends State<JobsPage> {
           if (index == 0) return _filters(context, shown.length);
           if (shown.isEmpty) {
             return InfoCard(
-              store.jobs.isEmpty
+              hidden && store.hiddenJobs.isEmpty
+                  ? 'Nichts ausgeblendet.'
+                  : !hidden && store.jobs.isEmpty
                   ? 'Noch keine Stellen. Starte unter „Suche“ einen Suchlauf; Suchprofil und Quellen richtest du unter „Einrichtung“ ein.'
                   : filtered
                   ? 'Keine Stelle passt zu Suche und Filtern.'
@@ -93,9 +96,10 @@ class _JobsPageState extends State<JobsPage> {
               child: dropdown<String>(
                 label: 'Status',
                 value: _status,
-                options: const <String, String>{
+                options: <String, String>{
                   '': 'Alle Status',
                   ...statusNames,
+                  hiddenFilter: 'Ausgeblendet (${store.hiddenJobs.length})',
                 },
                 onChanged: (value) => setState(() => _status = value),
               ),

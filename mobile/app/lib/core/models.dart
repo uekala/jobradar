@@ -33,6 +33,19 @@ const nextSteps = <String, List<NextStep>>{
   'verworfen': [NextStep('neu', 'Wiederherstellen')],
 };
 
+/// Auswahl im Statusfilter für alles, was der Server ausgeblendet hat.
+const hiddenFilter = 'ausgeblendet';
+
+/// Warum der Server eine Stelle ausblendet.
+const hiddenReasons = <String, String>{
+  'offline': 'Anzeige offline',
+  'dublette': 'Doppelte Anzeige',
+  'punkte': 'Unter den Mindestpunkten',
+};
+
+/// Ab so vielen Tagen vor ihrem Ende ist eine Bewerbungsfrist hervorgehoben.
+const deadlineSoonDays = 7;
+
 const sortNames = <String, String>{
   'score': 'Beste Treffer zuerst',
   'neu': 'Neueste zuerst',
@@ -117,6 +130,50 @@ bool isStale(Json job, DateTime now) {
   if (job['status'] != 'beworben') return false;
   final days = daysSince(statusTime(job), now);
   return days != null && days >= staleApplicationDays;
+}
+
+/// Vermerk zu einer Anzeige: offline oder der Grund, warum sie ausgeblendet
+/// ist. Leer, wenn es nichts zu sagen gibt.
+String visibilityNote(Json job) {
+  // Gemerktes bleibt sichtbar, auch wenn die Anzeige nicht mehr online ist.
+  if (str(job['offline_at']).isNotEmpty) return hiddenReasons['offline']!;
+  final reason = str(job['hidden']);
+  return reason.isEmpty ? '' : hiddenReasons[reason] ?? 'Ausgeblendet';
+}
+
+/// Kalendertage bis zum Ende der Bewerbungsfrist, am letzten Tag 0 und danach
+/// negativ. Null ohne Frist, auch bei Servern vor 0.14.0.
+int? deadlineDays(Json job, DateTime now) {
+  final text = str(job['application_deadline']);
+  if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(text)) return null;
+  final last = DateTime.tryParse(text);
+  if (last == null) return null;
+  // In UTC gerechnet, damit die Zeitumstellung keinen Tag kostet.
+  return DateTime.utc(
+    last.year,
+    last.month,
+    last.day,
+  ).difference(DateTime.utc(now.year, now.month, now.day)).inDays;
+}
+
+/// `Frist: TT.MM.JJJJ` oder leer, wenn keine bekannt ist.
+String deadlineText(Json job, DateTime now) {
+  final days = deadlineDays(job, now);
+  if (days == null) return '';
+  final date = deDate(job['application_deadline']);
+  if (days < 0) return 'Frist abgelaufen am $date';
+  return switch (days) {
+    0 => 'Frist: $date (heute)',
+    1 => 'Frist: $date (morgen)',
+    _ => 'Frist: $date',
+  };
+}
+
+/// Wahr, wenn eine neue oder gemerkte Stelle bald keine Bewerbung mehr annimmt.
+bool isDeadlineSoon(Json job, DateTime now) {
+  if (job['status'] != 'neu' && job['status'] != 'gemerkt') return false;
+  final days = deadlineDays(job, now);
+  return days != null && days >= 0 && days <= deadlineSoonDays;
 }
 
 /// Filtert wie die Weboberfläche: Text in Titel, Firma oder Ort, Status, Mindest-Score.

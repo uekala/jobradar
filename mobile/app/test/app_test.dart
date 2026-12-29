@@ -50,7 +50,19 @@ class FakeApi implements JobradarApi {
   @override
   Future<List<Json>> jobs(String sort) async {
     _check();
-    return [for (final job in items) Map<String, dynamic>.from(job)];
+    return [
+      for (final job in items)
+        if (job['hidden'] == null) Map<String, dynamic>.from(job),
+    ];
+  }
+
+  @override
+  Future<List<Json>> hiddenJobs(String sort) async {
+    _check();
+    return [
+      for (final job in items)
+        if (job['hidden'] != null) Map<String, dynamic>.from(job),
+    ];
   }
 
   @override
@@ -85,6 +97,8 @@ class FakeApi implements JobradarApi {
     if (status != null) {
       job['status'] = status;
       job['status_changed_at'] = DateTime.now().toUtc().toIso8601String();
+      // Wie am Server: Ausgeblendet ist nur, was den Status „neu“ hat.
+      job['hidden'] = status == 'neu' ? job['reason'] : null;
     }
     if (notes != null) job['notes'] = notes;
     return job;
@@ -267,6 +281,57 @@ void main() {
     expect(find.text('Account Manager'), findsOneWidget);
     expect(find.text('Systemadministrator Linux'), findsNothing);
     expect(find.text('1 Treffer'), findsOneWidget);
+  });
+
+  testWidgets('Ausgeblendetes steht nur im eigenen Filter und lässt sich merken', (
+    tester,
+  ) async {
+    final jobs = sampleJobs();
+    jobs.last['reason'] = jobs.last['hidden'] = 'offline';
+    jobs.last['offline_at'] = '2026-12-20T05:00:00+00:00';
+    final api = FakeApi(jobs);
+    await start(tester, api);
+    expect(find.text('Account Manager'), findsNothing);
+
+    await tester.tap(find.text('Neu').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ausgeblendet (1)').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Account Manager'), findsOneWidget);
+    expect(find.textContaining('Neu · Anzeige offline'), findsOneWidget);
+    expect(find.text('Systemadministrator Linux'), findsNothing);
+
+    await press(tester, 'Merken');
+    expect(api.items.last['status'], 'gemerkt');
+    expect(find.text('Nichts ausgeblendet.'), findsOneWidget);
+
+    // Der vorherige Status ist auch bei ausgeblendeten Stellen bekannt.
+    await tester.tap(find.text('Rückgängig'));
+    await tester.pumpAndSettle();
+    expect(api.items.last['status'], 'neu');
+    expect(find.text('Account Manager'), findsOneWidget);
+  });
+
+  testWidgets('Frist und Offline-Vermerk stehen bei Gemerktem und im Detail', (
+    tester,
+  ) async {
+    final jobs = sampleJobs();
+    jobs.first['status'] = 'gemerkt';
+    jobs.first['offline_at'] = '2026-12-20T12:00:00+00:00';
+    jobs.first['application_deadline'] = '2020-01-31';
+    await start(tester, FakeApi(jobs));
+    await tester.tap(find.byIcon(Icons.assignment_turned_in_outlined));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Gemerkt · Anzeige offline'), findsOneWidget);
+    expect(find.text('Frist abgelaufen am 31.01.2020'), findsOneWidget);
+
+    await tester.tap(find.text('Systemadministrator Linux'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Anzeige offline, festgestellt am 20.12.2026'),
+      findsOneWidget,
+    );
+    expect(find.text('Frist abgelaufen am 31.01.2020'), findsOneWidget);
   });
 
   testWidgets('Bewerbungen zeigen Gemerktes und führen zum nächsten Schritt', (

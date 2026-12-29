@@ -291,10 +291,14 @@ class JobCard extends StatelessWidget {
       color: theme.colorScheme.onSurfaceVariant,
     );
     final company = str(job['company']);
+    final now = DateTime.now();
+    final note = visibilityNote(job);
+    final deadline = deadlineText(job, now);
     final details = <String>[
       if (str(job['location']).isNotEmpty) str(job['location']),
       if (str(job['source']).isNotEmpty) str(job['source']),
       statusNames[str(job['status'])] ?? str(job['status']),
+      if (note.isNotEmpty) note,
     ];
     return Card(
       margin: EdgeInsets.zero,
@@ -334,6 +338,18 @@ class JobCard extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               Text(details.join(' · '), style: muted),
+              if (deadline.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(
+                  deadline,
+                  style: isDeadlineSoon(job, now)
+                      ? muted?.copyWith(
+                          color: theme.colorScheme.error,
+                          fontWeight: FontWeight.w600,
+                        )
+                      : muted,
+                ),
+              ],
               if (footer != null) ...[
                 const SizedBox(height: 2),
                 Text(

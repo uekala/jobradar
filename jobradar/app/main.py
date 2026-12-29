@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -160,7 +160,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.13.0",
+    version="0.14.0",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -276,6 +276,7 @@ class JobCreate(BaseModel):
     remote_type: str | None = None
     score: int | None = Field(default=None, ge=0, le=100)
     published_at: str | None = None
+    application_deadline: date | None = None
 
 
 class JobPatch(BaseModel):
@@ -507,7 +508,7 @@ _JOB_ORDER = {
 }
 
 
-_JOB_LIST_COLUMNS = "id,title,company,location,url,source,score,status,published_at,first_seen_at,last_seen_at,updated_at,hidden,offline_at"
+_JOB_LIST_COLUMNS = "id,title,company,location,url,source,score,status,published_at,first_seen_at,last_seen_at,updated_at,hidden,offline_at,application_deadline"
 _DUPLICATE_COUNT = "(SELECT COUNT(*) FROM jobs d WHERE d.duplicate_of = jobs.id) AS duplicate_count"
 
 
@@ -556,11 +557,12 @@ def create_job(payload: JobCreate) -> dict[str, Any]:
         db.execute(
             """INSERT INTO jobs
             (id,title,company,location,url,source,description,salary_min,salary_max,remote_type,score,base_score,
-             status,notes,published_at,first_seen_at,last_seen_at,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'neu','',?,?,?,?,?)""",
+             status,notes,published_at,application_deadline,first_seen_at,last_seen_at,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'neu','',?,?,?,?,?,?)""",
             (job_id, data["title"], data["company"], data["location"], data["url"], data["source"],
              data["description"], data["salary_min"], data["salary_max"], data["remote_type"],
-             data["score"], data["score"], data["published_at"], now, now, now, now),
+             data["score"], data["score"], data["published_at"],
+             payload.application_deadline and payload.application_deadline.isoformat(), now, now, now, now),
         )
         update_visibility(db)
         row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -588,7 +590,8 @@ def get_job(job_id: str) -> dict[str, Any]:
         job["duplicates"] = [
             dict(other)
             for other in db.execute(
-                """SELECT id, title, company, location, url, source, first_seen_at, offline_at FROM jobs
+                """SELECT id, title, company, location, url, source, first_seen_at, offline_at, application_deadline
+                FROM jobs
                 WHERE id != ? AND (duplicate_of = ? OR id = ? OR duplicate_of = ?) ORDER BY first_seen_at DESC, id""",
                 (job_id, job_id, job["duplicate_of"], job["duplicate_of"]),
             ).fetchall()
@@ -1333,8 +1336,9 @@ def _search_run(trigger: str) -> dict[str, Any]:
                     if duplicate is not None or (exists is not None and exists["imported_score"] is not None):
                         found_total += 1
                         db.execute(
-                            "UPDATE jobs SET last_seen_at=?,offline_at=NULL WHERE id=?",
-                            (now, (duplicate or exists)["id"]),
+                            """UPDATE jobs SET last_seen_at=?,offline_at=NULL,
+                            application_deadline=COALESCE(?,application_deadline) WHERE id=?""",
+                            (now, vacancy.get("application_deadline"), (duplicate or exists)["id"]),
                         )
                         continue
                     if exists is None:
@@ -1347,15 +1351,15 @@ def _search_run(trigger: str) -> dict[str, Any]:
                             """INSERT INTO jobs
                             (id,title,company,location,url,source,description,salary_min,salary_max,
                              remote_type,score,base_score,status,notes,
-                             published_at,first_seen_at,last_seen_at,created_at,updated_at,raw_json)
-                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'neu','',?,?,?,?,?,?)""",
+                             published_at,application_deadline,first_seen_at,last_seen_at,created_at,updated_at,raw_json)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'neu','',?,?,?,?,?,?,?)""",
                             (
                                 vacancy["id"], vacancy["title"], vacancy.get("company"),
                                 vacancy.get("location"), vacancy.get("url"), vacancy.get("source"),
                                 vacancy.get("description"), vacancy.get("salary_min"),
                                 vacancy.get("salary_max"), vacancy.get("remote_type"),
-                                score, score, vacancy.get("published_at"), now, now,
-                                now, now, json.dumps(vacancy.get("raw", {}), ensure_ascii=False),
+                                score, score, vacancy.get("published_at"), vacancy.get("application_deadline"),
+                                now, now, now, now, json.dumps(vacancy.get("raw", {}), ensure_ascii=False),
                             ),
                         )
                     else:
@@ -1369,12 +1373,14 @@ def _search_run(trigger: str) -> dict[str, Any]:
                                 salary_min=COALESCE(?,salary_min),salary_max=COALESCE(?,salary_max),
                                 remote_type=COALESCE(?,remote_type),
                                 base_score=?,score=CASE WHEN status IN ('gemerkt','verworfen') THEN score ELSE ? END,
-                                published_at=?,last_seen_at=?,updated_at=?,raw_json=? WHERE id=?""",
+                                published_at=?,application_deadline=COALESCE(?,application_deadline),
+                                last_seen_at=?,updated_at=?,raw_json=? WHERE id=?""",
                                 (
                                     vacancy["title"], vacancy.get("company"), vacancy.get("location"),
                                     vacancy.get("url"), vacancy.get("source"), vacancy.get("description") or "",
                                     vacancy.get("salary_min"), vacancy.get("salary_max"), vacancy.get("remote_type"),
-                                    score, score, vacancy.get("published_at"), now, now,
+                                    score, score, vacancy.get("published_at"),
+                                    vacancy.get("application_deadline"), now, now,
                                     json.dumps(vacancy.get("raw", {}), ensure_ascii=False), vacancy["id"],
                                 ),
                             )
