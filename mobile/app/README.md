@@ -19,9 +19,10 @@ Passwort der Weboberfläche; über Tailscale ist die Verbindung verschlüsselt.
 
 ## Installieren und aktualisieren
 
-Jedes Release `mobile-v<Version>` trägt eine signierte APK. In Obtainium als Quelle
-`https://github.com/uekala/jobradar` eintragen und als Filter für Releases `mobile-v` setzen, damit die Releases des
-Dienstes nicht stören.
+Releases der App haben den Tag `mobile-v<Version>`, die signierte APK hängt daran. In Obtainium als Quelle
+`https://github.com/uekala/jobradar` eintragen und den Filter für Release-Titel leer lassen. Obtainium vergleicht den
+Filter mit dem Titel („Jobradar Mobile 1.1.0“), nicht mit dem Tag; `mobile-v` würde also nichts finden. Kommen später
+Releases des Dienstes dazu, `Jobradar Mobile` als Filter setzen.
 
 ## Entwickeln
 
