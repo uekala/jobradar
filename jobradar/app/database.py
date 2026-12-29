@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 
 DEFAULT_DB_PATH = "/data/jobradar.db"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def database_path() -> str:
@@ -186,7 +186,7 @@ def initialize_database(db_path: str | None = None) -> None:
             );
 
             INSERT INTO schema_meta(key, value)
-            VALUES ('schema_version', '7')
+            VALUES ('schema_version', '8')
             ON CONFLICT(key) DO UPDATE SET value = excluded.value;
             """
         )
@@ -200,9 +200,12 @@ def initialize_database(db_path: str | None = None) -> None:
             "import_source": "TEXT",
             "import_json": "TEXT",
             "status_changed_at": "TEXT",
-            # Ausgeblendet: „punkte“ (unter min_score der Quelle) oder „dublette“; siehe listing.py
+            # Ausgeblendet: „offline“, „punkte“ (unter min_score der Quelle) oder „dublette“; siehe listing.py
             "hidden": "TEXT",
             "duplicate_of": "TEXT",
+            # Seit wann die Anzeige nicht mehr abrufbar ist und wann zuletzt geprüft wurde; siehe offline.py
+            "offline_at": "TEXT",
+            "checked_at": "TEXT",
         })
         db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_duplicate_of ON jobs(duplicate_of)")
         _add_missing_columns(db, "runs", {

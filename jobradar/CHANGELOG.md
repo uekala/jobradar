@@ -1,5 +1,13 @@
 # Änderungen der Jobradar-App
 
+## 0.13.0
+
+- **Abgelaufene Anzeigen verschwinden aus der Liste.** Nach jedem Suchlauf prüft Jobradar bis zu 40 gespeicherte Stellen der Arbeitsagentur, die nicht mehr in den Treffern standen. Ist eine Anzeige nicht mehr online, steht die Stelle unter „Ausgeblendet“ mit dem Vermerk „Anzeige offline“. Gelöscht wird nichts.
+- Gemerktes, Beworbenes und Entschiedenes bleibt sichtbar; Gemerktes bekommt nur den Vermerk. Taucht eine Anzeige wieder auf, steht die Stelle wieder in der Liste.
+- Gibt es dieselbe Stelle mehrfach, vertritt eine Anzeige die Gruppe, die noch online ist.
+- Ein Fehler bei dieser Prüfung ändert das Ergebnis des Suchlaufs nicht.
+- Schnittstelle: neues Feld `offline_at`, neuer Grund `offline` in `hidden`. Datenbankschema 8; vor der Umstellung entsteht wie immer ein Backup.
+
 ## 0.12.2
 
 - Behoben: Ließ sich die Beschreibung einer neuen Stelle der Arbeitsagentur einmal nicht laden, blieb die Stelle dauerhaft ohne Beschreibung und mit zu wenig Punkten. Der Abruf wird jetzt beim nächsten Suchlauf nachgeholt, solange die Anzeige in den Treffern steht.

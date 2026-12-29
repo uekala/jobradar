@@ -270,6 +270,25 @@ def _too_old(published: str | None, days: int, today: date) -> bool:
         return False
 
 
+def is_online(refnr: str) -> bool:
+    """Ob die Anzeige noch abrufbar ist; nur 404 heißt nein, alles andere wirft.
+
+    Bewusst ohne Ausweichpfad: Was v3 bei gelöschten Anzeigen antwortet, ist nicht bekannt.
+    """
+    path = DETAIL_PATHS[0].format(code=base64.b64encode(refnr.encode()).decode())
+    try:
+        data = _get_json(path, timeout=10)
+    except HttpStatusError as err:
+        if err.status == 404:
+            return False
+        raise
+    finally:
+        time.sleep(PAUSE_SECONDS)
+    if not isinstance(data, dict) or not data:
+        raise ArbeitsagenturError(f"Unbekanntes Format unter {DETAIL_PATHS[0]}")
+    return True
+
+
 class _Client:
     def __init__(self, get_json: Callable[..., Any], pause: Callable[[float], None]) -> None:
         self._get_json = get_json

@@ -1,4 +1,4 @@
-"""Was in der Stellenliste steht: Neubewertung, Lernanpassung, Mindestpunkte und Dubletten.
+"""Was in der Stellenliste steht: Neubewertung, Lernanpassung, Mindestpunkte, Dubletten und Abgelaufenes.
 
 Ausgeblendete Stellen bleiben gespeichert (Spalte ``hidden``). Alles hier wird aus den
 gespeicherten Daten abgeleitet und bei jedem Suchlauf neu bestimmt, es geht also nichts verloren.
@@ -13,6 +13,7 @@ from .scoring import evaluate_vacancy
 
 MIN_SCORE = "punkte"
 DUPLICATE = "dublette"
+OFFLINE = "offline"
 # Nur neue Stellen werden ausgeblendet; was gemerkt, beworben oder entschieden ist, bleibt sichtbar.
 OPEN_STATUS = "neu"
 
@@ -148,11 +149,11 @@ def _profile(db: Any) -> dict[str, Any]:
 
 
 def update_visibility(db: Any) -> dict[str, int]:
-    """Wendet Lernanpassung und Mindestpunkte an und fasst Dubletten zusammen."""
+    """Wendet Lernanpassung und Mindestpunkte an, fasst Dubletten zusammen und blendet Abgelaufenes aus."""
     _apply_learning(db, _profile(db))
     minimum = _minimum_scores(db)
     jobs = [dict(row) for row in db.execute(
-        "SELECT id, title, company, location, score, status, last_seen_at, imported_score, hidden, duplicate_of FROM jobs"
+        "SELECT id, title, company, location, score, status, last_seen_at, imported_score, hidden, duplicate_of, offline_at FROM jobs"
     )]
 
     def reachable(job: dict[str, Any]) -> bool:
@@ -161,15 +162,18 @@ def update_visibility(db: Any) -> dict[str, int]:
         source, separator, _ = job["id"].partition(":")
         return not separator or job["score"] >= minimum.get(source, 0)
 
-    # Wer zuerst kommt, vertritt die Gruppe: Entschiedenes vor Neuem, dann was die Mindestpunkte
-    # erreicht, dann die zuletzt gesehene Anzeige, weil deren Adresse am ehesten noch gilt.
+    # Wer zuerst kommt, vertritt die Gruppe: Entschiedenes vor Neuem, dann was noch online
+    # ist, dann was die Mindestpunkte erreicht, dann die zuletzt gesehene Anzeige, weil deren Adresse am ehesten noch gilt.
     jobs.sort(key=lambda job: job["id"])
     jobs.sort(
-        key=lambda job: (job["status"] != OPEN_STATUS, reachable(job), job["last_seen_at"] or "", job["score"] or 0),
+        key=lambda job: (
+            job["status"] != OPEN_STATUS, job["offline_at"] is None, reachable(job),
+            job["last_seen_at"] or "", job["score"] or 0,
+        ),
         reverse=True,
     )
     leaders = _Leaders()
-    counts = {MIN_SCORE: 0, DUPLICATE: 0}
+    counts = {MIN_SCORE: 0, DUPLICATE: 0, OFFLINE: 0}
     for job in jobs:
         key = _comparable(job)
         leader = leaders.find(key) if key else None
@@ -181,6 +185,8 @@ def update_visibility(db: Any) -> dict[str, int]:
                 hidden = MIN_SCORE
             if key and leader is None:
                 leaders.add(key, job["id"])
+        if job["offline_at"] is not None and job["status"] == OPEN_STATUS:
+            hidden = OFFLINE
         if hidden:
             counts[hidden] += 1
         if (hidden, duplicate_of) != (job["hidden"], job["duplicate_of"]):

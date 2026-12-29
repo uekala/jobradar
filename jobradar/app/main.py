@@ -35,6 +35,7 @@ from .backup import (
 from .database import connect, database_is_ready, database_path, initialize_database
 from .importer import imported_details, run_import
 from .listing import posting_key, refresh_jobs, same_place, update_visibility
+from .offline import check_offline
 from .pairing import (
     PAYLOAD_TYPE,
     PAYLOAD_VERSION,
@@ -159,7 +160,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Jobradar",
-    version="0.12.2",
+    version="0.13.0",
     description="Lokaler, KI-unabhängiger Jobradar für Home Assistant",
     lifespan=lifespan,
 )
@@ -506,7 +507,7 @@ _JOB_ORDER = {
 }
 
 
-_JOB_LIST_COLUMNS = "id,title,company,location,url,source,score,status,published_at,first_seen_at,last_seen_at,updated_at,hidden"
+_JOB_LIST_COLUMNS = "id,title,company,location,url,source,score,status,published_at,first_seen_at,last_seen_at,updated_at,hidden,offline_at"
 _DUPLICATE_COUNT = "(SELECT COUNT(*) FROM jobs d WHERE d.duplicate_of = jobs.id) AS duplicate_count"
 
 
@@ -523,7 +524,7 @@ def list_jobs(
 ) -> dict[str, Any]:
     # compact lässt Beschreibung, Notizen und Rohdaten weg – die Liste in der Oberfläche braucht sie nicht.
     columns = _JOB_LIST_COLUMNS if compact else "*"
-    # hidden=true zeigt nur, was ausgeblendet ist: Stellen unter den Mindestpunkten und Dubletten.
+    # hidden=true zeigt nur, was ausgeblendet ist: Stellen unter den Mindestpunkten, Dubletten und Abgelaufenes.
     clauses: list[str] = ["hidden IS NOT NULL" if hidden else "hidden IS NULL"]
     params: list[Any] = []
     if status:
@@ -587,7 +588,7 @@ def get_job(job_id: str) -> dict[str, Any]:
         job["duplicates"] = [
             dict(other)
             for other in db.execute(
-                """SELECT id, title, company, location, url, source, first_seen_at FROM jobs
+                """SELECT id, title, company, location, url, source, first_seen_at, offline_at FROM jobs
                 WHERE id != ? AND (duplicate_of = ? OR id = ? OR duplicate_of = ?) ORDER BY first_seen_at DESC, id""",
                 (job_id, job_id, job["duplicate_of"], job["duplicate_of"]),
             ).fetchall()
@@ -1085,6 +1086,24 @@ def _ids_with_details(db: Any) -> set[str]:
     }
 
 
+def _hide_offline_jobs(run_started: str) -> None:
+    """Blendet abgelaufene Anzeigen aus. Wirft nie: Der Suchlauf ist da schon gespeichert und bleibt, wie er ist."""
+    try:
+        result = check_offline(connect, run_started)
+        with connect() as db:
+            update_visibility(db)
+    except Exception as err:
+        _LOGGER.error("Prüfung auf abgelaufene Anzeigen fehlgeschlagen: %s", err)
+        return
+    if result["unconfirmed"]:
+        _LOGGER.warning(
+            "Abgelaufene Anzeigen nicht erkannt: %s Abrufe ohne Treffer, aber keiner mit Daten", result["unconfirmed"]
+        )
+    if result["stopped"]:
+        _LOGGER.warning("Prüfung auf abgelaufene Anzeigen abgebrochen: %s", result["stopped"])
+    _LOGGER.info("Anzeigen geprüft: %s online, %s offline", result["online"], result["offline"])
+
+
 def _is_new_posting(db: Any, job_id: str, started: str) -> bool:
     row = db.execute(
         """SELECT hidden, (SELECT MIN(d.first_seen_at) FROM jobs d WHERE d.duplicate_of = jobs.id) AS earliest
@@ -1140,8 +1159,8 @@ def refresh_stored_jobs() -> None:
         _LOGGER.error("Neubewertung beim Start fehlgeschlagen: %s", err)
         return
     _LOGGER.info(
-        "Stellen neu bewertet; ausgeblendet: %s unter den Mindestpunkten, %s Dubletten",
-        counts["punkte"], counts["dublette"],
+        "Stellen neu bewertet; ausgeblendet: %s unter den Mindestpunkten, %s Dubletten, %s offline",
+        counts["punkte"], counts["dublette"], counts["offline"],
     )
 
 
@@ -1291,6 +1310,11 @@ def _search_run(trigger: str) -> dict[str, Any]:
             now = now_iso()
             with connect() as db:
                 for vacancy in vacancies:
+                    # Wieder in den Treffern, also online, auch wenn die Adresse an einem anderen Eintrag hängt.
+                    db.execute(
+                        "UPDATE jobs SET offline_at=NULL WHERE offline_at IS NOT NULL AND (id=? OR url=?)",
+                        (vacancy["id"], vacancy.get("url")),
+                    )
                     score, excluded = evaluate_vacancy(vacancy, profile, rules)
                     if excluded:
                         continue
@@ -1309,7 +1333,7 @@ def _search_run(trigger: str) -> dict[str, Any]:
                     if duplicate is not None or (exists is not None and exists["imported_score"] is not None):
                         found_total += 1
                         db.execute(
-                            "UPDATE jobs SET last_seen_at=? WHERE id=?",
+                            "UPDATE jobs SET last_seen_at=?,offline_at=NULL WHERE id=?",
                             (now, (duplicate or exists)["id"]),
                         )
                         continue
@@ -1388,6 +1412,8 @@ def _search_run(trigger: str) -> dict[str, Any]:
                     new_ids,
                 )
             ]
+    if any(source["id"] == "arbeitsagentur" for source in supported_sources):
+        _hide_offline_jobs(started)
     return {
         "run": dict(row),
         "sources_checked": len(supported_sources),
