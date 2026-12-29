@@ -3,6 +3,7 @@
 ## 0.14.0
 
 - **Bewerbungsfrist.** Nennt Karriere.NRW eine Frist, steht sie in der Liste, unter „Bewerbungen“ und in der Einzelansicht. In den letzten sieben Tagen ist sie bei neuen und gemerkten Stellen hervorgehoben, danach heißt es „Frist abgelaufen“. Der letzte Tag zählt noch mit. Ausgeblendet oder anders bewertet wird deswegen nichts.
+- **Behoben: Karriere.NRW lieferte keine Stellen mehr.** Die Schnittstelle wurde umgebaut, jede Suche ergab null Treffer, und der Suchlauf meldete trotzdem „Erfolgreich“. Jobradar nutzt jetzt die neuen Suchfelder und liest alle Seiten; eine unerwartete Antwort steht als Fehler im Suchlauf.
 - Schon gespeicherte Stellen von Karriere.NRW bekommen ihre Frist beim ersten Start aus den gespeicherten Daten. Die übrigen Quellen liefern keine.
 - Schnittstelle: neues Feld `application_deadline` (JJJJ-MM-TT) in `GET /api/jobs` und in der Einzelansicht, auch je gleicher Anzeige; `POST /api/jobs` nimmt es an. Datenbankschema 9; vor der Umstellung entsteht wie immer ein Backup.
 

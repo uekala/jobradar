@@ -1,11 +1,5 @@
-from app.sources.karriere_nrw import _plain_text, _radius_code, search_vacancies
-
-
-def test_radius_maps_to_supported_api_bands():
-    assert _radius_code(5) == 0
-    assert _radius_code(12) == 2
-    assert _radius_code(50) == 4
-    assert _radius_code(500) == 7
+import pytest
+from app.sources.karriere_nrw import _plain_text, search_vacancies
 
 
 def test_plain_text_removes_html_markup():
@@ -14,11 +8,11 @@ def test_plain_text_removes_html_markup():
 
 def test_search_fetches_details_and_normalizes_vacancy(monkeypatch):
     responses = iter([
-        {"results": [{
+        {"count": 1, "pages": 1, "items": [{
             "uuid": "vacancy-123",
-            "titel_der_stelle": "IT-Administrator",
-            "ausschreibende_behoerde": "Land NRW",
-            "ort": "Düsseldorf",
+            "title": "IT-Administrator",
+            "authority": "Land NRW",
+            "location": "Düsseldorf",
         }]},
         {
             "uuid": "vacancy-123",
@@ -50,8 +44,74 @@ def test_search_fetches_details_and_normalizes_vacancy(monkeypatch):
     assert vacancy["published_at"] == "2026-11-01"
     assert vacancy["application_deadline"] == "2026-12-01"
     assert len(requested) == 2
-    assert "ort=Krefeld" in requested[0]
-    assert "umkreis=4" in requested[0]
+    assert "location=Krefeld" in requested[0]
+    assert "distance=50" in requested[0]
+    assert "careerfield=3" in requested[0]
+
+
+def hit(number):
+    return {"uuid": f"v{number}", "title": f"Titel {number}", "authority": "Amt", "location": "Essen",
+            "published": "2026-12-01", "deadline": "2027-01-12"}
+
+
+def fake_api(monkeypatch, pages):
+    """Liefert die Suchseiten der Reihe nach; Einzelabrufe antworten ohne Angaben."""
+    searches, details = [], []
+
+    def get_json(url, timeout=20):
+        if "/suche?" not in url:
+            details.append(url)
+            return {}
+        searches.append(url)
+        answer = pages[len(searches) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("app.sources.karriere_nrw._get_json", get_json)
+    return searches, details
+
+
+def test_search_reads_all_pages_and_falls_back_to_the_hit(monkeypatch):
+    searches, _ = fake_api(monkeypatch, [
+        {"count": 3, "pages": 2, "items": [hit(1), hit(2)]},
+        {"count": 3, "pages": 2, "items": [hit(3)]},
+    ])
+    vacancies = search_vacancies(["Linux"])
+    assert [v["title"] for v in vacancies] == ["Titel 1", "Titel 2", "Titel 3"]
+    assert (vacancies[0]["company"], vacancies[0]["location"]) == ("Amt", "Essen")
+    assert (vacancies[0]["published_at"], vacancies[0]["application_deadline"]) == ("2026-12-01", "2027-01-12")
+    assert ["page=1" in searches[0], "page=2" in searches[1], len(searches)] == [True, True, 2]
+
+
+def test_search_stops_at_the_limit(monkeypatch):
+    searches, details = fake_api(monkeypatch, [{"count": 90, "pages": 9, "items": [hit(n) for n in range(10)]}])
+    assert len(search_vacancies(["Linux", "Windows"], limit=3)) == 3
+    assert (len(searches), len(details)) == (1, 3)
+
+
+def test_no_hits_are_no_error(monkeypatch):
+    fake_api(monkeypatch, [{"count": 0, "pages": 1, "items": []}])
+    vacancies = search_vacancies(["Linux"])
+    assert vacancies == [] and vacancies.warnings == []
+
+
+@pytest.mark.parametrize("answer", [
+    {"results_count": 1, "results": [hit(1)]},
+    {"count": 5, "pages": 1, "items": []},
+    {"count": 1, "pages": 1, "items": [{"id": "ohne uuid"}]},
+])
+def test_changed_answers_are_errors(monkeypatch, answer):
+    fake_api(monkeypatch, [answer])
+    with pytest.raises(RuntimeError):
+        search_vacancies(["Linux"])
+
+
+def test_a_failing_page_keeps_the_hits_before_it(monkeypatch):
+    fake_api(monkeypatch, [{"count": 20, "pages": 2, "items": [hit(1)]}, RuntimeError("HTTP 500")])
+    vacancies = search_vacancies(["Linux"])
+    assert [v["id"] for v in vacancies] == ["karriere-nrw:v1"]
+    assert vacancies.warnings == ["Linux: HTTP 500"]
 
 
 def test_search_run_persists_vacancies_and_updates_existing_without_resetting_status(tmp_path, monkeypatch):

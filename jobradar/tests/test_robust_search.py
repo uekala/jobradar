@@ -118,7 +118,7 @@ def fake_nrw(monkeypatch, broken):
         if any(part in url for part in broken):
             raise RuntimeError("HTTP 404")
         if "/suche" in url:
-            return {"results": [{"uuid": "eins"}, {"uuid": "zwei"}]}
+            return {"count": 2, "pages": 1, "items": [{"uuid": "eins"}, {"uuid": "zwei"}]}
         return {"titel_der_stelle": "Administrator"}
 
     monkeypatch.setattr(karriere_nrw, "_get_json", get_json)
