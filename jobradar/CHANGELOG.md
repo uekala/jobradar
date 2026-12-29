@@ -1,5 +1,11 @@
 # Änderungen der Jobradar-App
 
+## 0.14.0
+
+- **Bewerbungsfrist.** Nennt Karriere.NRW eine Frist, steht sie in der Liste, unter „Bewerbungen“ und in der Einzelansicht. In den letzten sieben Tagen ist sie bei neuen und gemerkten Stellen hervorgehoben, danach heißt es „Frist abgelaufen“. Der letzte Tag zählt noch mit. Ausgeblendet oder anders bewertet wird deswegen nichts.
+- Schon gespeicherte Stellen von Karriere.NRW bekommen ihre Frist beim ersten Start aus den gespeicherten Daten. Die übrigen Quellen liefern keine.
+- Schnittstelle: neues Feld `application_deadline` (JJJJ-MM-TT) in `GET /api/jobs` und in der Einzelansicht, auch je gleicher Anzeige; `POST /api/jobs` nimmt es an. Datenbankschema 9; vor der Umstellung entsteht wie immer ein Backup.
+
 ## 0.13.0
 
 - **Abgelaufene Anzeigen verschwinden aus der Liste.** Nach jedem Suchlauf prüft Jobradar bis zu 40 gespeicherte Stellen der Arbeitsagentur, die nicht mehr in den Treffern standen. Ist eine Anzeige nicht mehr online, steht die Stelle unter „Ausgeblendet“ mit dem Vermerk „Anzeige offline“. Gelöscht wird nichts.

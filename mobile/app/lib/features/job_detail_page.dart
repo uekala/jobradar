@@ -160,11 +160,18 @@ class _JobDetailPageState extends State<JobDetailPage> {
     final company = str(job['company']);
     final url = str(job['url']);
     final score = intOrNull(job['score']);
+    final now = DateTime.now();
+    final note = visibilityNote(job);
+    final deadline = deadlineText(job, now);
     final meta = <String>[
       if (str(job['location']).isNotEmpty) str(job['location']),
       if (str(job['source']).isNotEmpty) str(job['source']),
       if (str(job['remote_type']).isNotEmpty) str(job['remote_type']),
       'Erstmals gesehen ${deDate(job['first_seen_at'])}',
+      if (str(job['offline_at']).isNotEmpty)
+        '$note, festgestellt am ${deDate(job['offline_at'])}'
+      else if (note.isNotEmpty)
+        note,
     ];
     final factors = jsonList(job['score_breakdown']);
     final history = jsonList(job['status_history']);
@@ -211,6 +218,18 @@ class _JobDetailPageState extends State<JobDetailPage> {
         ),
         const SizedBox(height: 8),
         Text(meta.join(' · '), style: theme.textTheme.bodySmall),
+        if (deadline.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            deadline,
+            style: isDeadlineSoon(job, now)
+                ? TextStyle(
+                    color: theme.colorScheme.error,
+                    fontWeight: FontWeight.w600,
+                  )
+                : null,
+          ),
+        ],
         if (url.isNotEmpty) ...[
           const SizedBox(height: 12),
           Align(

@@ -78,6 +78,46 @@ void main() {
     expect(deDate(null), '–');
   });
 
+  test('nennt die Bewerbungsfrist nach Kalendertagen', () {
+    Json due(String? date, [String status = 'neu']) => <String, dynamic>{
+      'application_deadline': date,
+      'status': status,
+    };
+    final now = DateTime(2027, 1, 12, 23, 30);
+    expect(deadlineText(due('2027-01-31'), now), 'Frist: 31.01.2027');
+    expect(deadlineText(due('2027-01-13'), now), 'Frist: 13.01.2027 (morgen)');
+    // Der letzte Tag zählt noch.
+    expect(deadlineText(due('2027-01-12'), now), 'Frist: 12.01.2027 (heute)');
+    expect(
+      deadlineText(due('2027-01-11'), now),
+      'Frist abgelaufen am 11.01.2027',
+    );
+    expect(deadlineText(due(null), now), '');
+    expect(deadlineText(due('bald'), now), '');
+    expect(deadlineText(<String, dynamic>{}, now), '');
+    // Über die Zeitumstellung hinweg.
+    expect(deadlineDays(due('2027-03-29'), DateTime(2027, 3, 27, 12)), 2);
+
+    expect(isDeadlineSoon(due('2027-01-19'), now), isTrue);
+    expect(isDeadlineSoon(due('2027-01-20'), now), isFalse);
+    expect(isDeadlineSoon(due('2027-01-11'), now), isFalse);
+    expect(isDeadlineSoon(due('2027-01-13', 'gemerkt'), now), isTrue);
+    expect(isDeadlineSoon(due('2027-01-13', 'beworben'), now), isFalse);
+  });
+
+  test('nennt den Grund, warum eine Stelle ausgeblendet ist', () {
+    String note(String? hidden, [String? offline]) => visibilityNote(
+      <String, dynamic>{'hidden': hidden, 'offline_at': offline},
+    );
+    expect(note(null), '');
+    expect(note('dublette'), 'Doppelte Anzeige');
+    expect(note('punkte'), 'Unter den Mindestpunkten');
+    expect(note('offline', '2026-12-20T05:00:00Z'), 'Anzeige offline');
+    expect(note(null, '2026-12-20T05:00:00Z'), 'Anzeige offline');
+    expect(note('künftig'), 'Ausgeblendet');
+    expect(visibilityNote(<String, dynamic>{}), '');
+  });
+
   test('fasst einen Suchlauf zusammen', () {
     expect(
       runSummary(<String, dynamic>{

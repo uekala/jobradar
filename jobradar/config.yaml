@@ -1,5 +1,5 @@
 name: Jobradar
-version: "0.13.0"
+version: "0.14.0"
 slug: jobradar
 description: "Eigenständiger, lokaler Jobradar für Home Assistant Green"
 url: https://github.com/uekala/jobradar

@@ -6,6 +6,8 @@ halten: eine Suchanfrage und eine Detailanfrage je gelieferter Stelle.
 from __future__ import annotations
 
 import json
+import re
+from datetime import date
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -33,6 +35,22 @@ def _plain_text(markup: str | None) -> str:
     parser = _TextExtractor()
     parser.feed(markup)
     return " ".join(parser.parts)
+
+
+def deadline(*candidates: object) -> str | None:
+    """Das erste lesbare Datum als JJJJ-MM-TT; was kein Datum ist, zählt als nicht angegeben."""
+    for value in candidates:
+        text = str(value or "").strip()
+        if match := re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", text):
+            text = f"{match[3]}-{match[2]:0>2}-{match[1]:0>2}"
+        # Eine Uhrzeit dahinter spielt keine Rolle.
+        match = re.match(r"\d{4}-\d{2}-\d{2}(?=$|[T ])", text)
+        try:
+            if match:
+                return date.fromisoformat(match[0]).isoformat()
+        except ValueError:
+            continue
+    return None
 
 
 def _get_json(url: str, timeout: int = 20) -> dict:
@@ -116,7 +134,7 @@ def search_vacancies(
             "source": "Karriere.NRW",
             "description": description,
             "published_at": detail.get("erscheinungsdatum") or metadata.get("erscheinungsdatum"),
-            "application_deadline": detail.get("bewerbungsfrist") or metadata.get("bewerbungsfrist"),
+            "application_deadline": deadline(detail.get("bewerbungsfrist"), metadata.get("bewerbungsfrist")),
             "raw": detail,
         })
     if failed:

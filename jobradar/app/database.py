@@ -1,12 +1,13 @@
 """SQLite-Speicher für den eigenständigen Jobradar-Dienst."""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from pathlib import Path
 
 DEFAULT_DB_PATH = "/data/jobradar.db"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def database_path() -> str:
@@ -186,7 +187,7 @@ def initialize_database(db_path: str | None = None) -> None:
             );
 
             INSERT INTO schema_meta(key, value)
-            VALUES ('schema_version', '8')
+            VALUES ('schema_version', '9')
             ON CONFLICT(key) DO UPDATE SET value = excluded.value;
             """
         )
@@ -206,7 +207,11 @@ def initialize_database(db_path: str | None = None) -> None:
             # Seit wann die Anzeige nicht mehr abrufbar ist und wann zuletzt geprüft wurde; siehe offline.py
             "offline_at": "TEXT",
             "checked_at": "TEXT",
+            # Letzter Tag der Bewerbungsfrist als JJJJ-MM-TT
+            "application_deadline": "TEXT",
         })
+        if "application_deadline" not in columns:
+            _backfill_deadlines(db)
         db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_duplicate_of ON jobs(duplicate_of)")
         _add_missing_columns(db, "runs", {
             "sources": "TEXT",
@@ -217,6 +222,20 @@ def initialize_database(db_path: str | None = None) -> None:
         db.execute(
             "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),)
         )
+
+
+def _backfill_deadlines(db: sqlite3.Connection) -> None:
+    """Holt die Fristen gespeicherter Stellen einmalig aus deren Rohdaten nach."""
+    from .sources.karriere_nrw import deadline  # lokaler Import: nur für diese Umstellung
+
+    for row in db.execute("SELECT id, raw_json FROM jobs WHERE id LIKE 'karriere-nrw:%'").fetchall():
+        try:
+            raw = json.loads(row["raw_json"] or "{}")
+        except ValueError:
+            continue
+        found = deadline(raw.get("bewerbungsfrist")) if isinstance(raw, dict) else None
+        if found:
+            db.execute("UPDATE jobs SET application_deadline = ? WHERE id = ?", (found, row["id"]))
 
 
 def _add_missing_columns(db: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:

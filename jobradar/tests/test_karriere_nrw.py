@@ -48,6 +48,7 @@ def test_search_fetches_details_and_normalizes_vacancy(monkeypatch):
     assert vacancy["company"] == "Land NRW"
     assert vacancy["description"] == "Linux und VMware\n\nTV-L"
     assert vacancy["published_at"] == "2026-11-01"
+    assert vacancy["application_deadline"] == "2026-12-01"
     assert len(requested) == 2
     assert "ort=Krefeld" in requested[0]
     assert "umkreis=4" in requested[0]

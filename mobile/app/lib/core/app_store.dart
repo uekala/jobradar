@@ -37,6 +37,9 @@ class AppStore extends ChangeNotifier {
 
   Json overview = <String, dynamic>{};
   List<Json> jobs = <Json>[];
+
+  /// Vom Server ausgeblendet: offline, doppelt oder unter den Mindestpunkten.
+  List<Json> hiddenJobs = <Json>[];
   String sort = 'score';
 
   /// Gemerkt, Beworben und Absage, jeweils zuletzt geänderte zuerst.
@@ -152,6 +155,7 @@ class AppStore extends ChangeNotifier {
     _api = null;
     overview = <String, dynamic>{};
     jobs = <Json>[];
+    hiddenJobs = <Json>[];
     pipeline = <String, List<Json>>{};
     lastSearch = null;
     loadedOnce = false;
@@ -181,13 +185,15 @@ class AppStore extends ChangeNotifier {
       final results = await Future.wait<dynamic>([
         client.overview(),
         client.jobs(sort),
+        client.hiddenJobs(sort),
         for (final status in pipelineStatuses) client.jobsWithStatus(status),
       ]);
       overview = results[0] as Json;
       jobs = results[1] as List<Json>;
+      hiddenJobs = results[2] as List<Json>;
       pipeline = <String, List<Json>>{
         for (var i = 0; i < pipelineStatuses.length; i++)
-          pipelineStatuses[i]: results[i + 2] as List<Json>,
+          pipelineStatuses[i]: results[i + 3] as List<Json>,
       };
       loadedOnce = true;
       error = null;
@@ -215,7 +221,11 @@ class AppStore extends ChangeNotifier {
   Future<String?> setStatus(String id, String status) async {
     if (!paired) return null;
     String? previous;
-    for (final job in <Json>[...jobs, ...pipeline.values.expand((e) => e)]) {
+    for (final job in <Json>[
+      ...jobs,
+      ...hiddenJobs,
+      ...pipeline.values.expand((e) => e),
+    ]) {
       if (job['id'] == id) previous = str(job['status']);
     }
     try {

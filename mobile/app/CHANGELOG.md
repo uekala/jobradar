@@ -1,5 +1,11 @@
 # Änderungen der Handy-App
 
+## 1.2.0
+
+- **Ausgeblendetes ansehen.** Der Statusfilter hat die Auswahl „Ausgeblendet“. Jede Karte nennt den Grund: „Anzeige offline“, „Doppelte Anzeige“ oder „Unter den Mindestpunkten“. „Merken“ holt eine Stelle zurück in die Liste. Braucht Jobradar 0.12.0 oder neuer auf dem Server.
+- Gemerkte und beworbene Stellen zeigen ebenfalls, wenn die Anzeige offline ist (ab Server 0.13.0).
+- **Bewerbungsfrist** in Liste, Bewerbungen und Einzelansicht, in den letzten sieben Tagen hervorgehoben (ab Server 0.14.0). Eine Frist nennt bisher nur Karriere.NRW.
+
 ## 1.1.0
 
 - **Benachrichtigungen von der App selbst**, ohne Home Assistant und ohne fremden Dienst: neue Stellen ab deiner Mindestpunktzahl und gescheiterte Suchläufe. Einschalten unter Einrichtung → Benachrichtigungen. Die App fragt dafür etwa alle 15 Minuten deinen Server, auch wenn sie zu ist.
