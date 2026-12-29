@@ -172,7 +172,7 @@ def test_many_jobs_are_sorted_out_quickly(client):
         )
         start = time.monotonic()
         counts = update_visibility(db)
-    assert counts == {"punkte": 0, "dublette": 0}
+    assert counts == {"punkte": 0, "dublette": 0, "offline": 0}
     assert time.monotonic() - start < 5
 
 

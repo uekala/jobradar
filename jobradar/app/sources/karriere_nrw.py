@@ -11,6 +11,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from . import Vacancies
+
 BASE_URL = "https://api.karriere.nrw/v1.0/opennrw"
 
 
@@ -50,8 +52,11 @@ def search_vacancies(
     location: str | None = None,
     radius_km: int | None = None,
     limit: int = 50,
-) -> list[dict]:
-    """Sucht öffentliche NRW-Stellen und lädt ihre Detaildatensätze."""
+) -> Vacancies:
+    """Sucht öffentliche NRW-Stellen und lädt ihre Detaildatensätze.
+
+    Ein einzelner Fehler hält den Rest nicht auf und steht in ``warnings``; scheitert alles, wird er geworfen.
+    """
     normalized_terms = [term.strip() for term in terms if term and term.strip()]
     if not normalized_terms:
         raise ValueError("At least one search term is required")
@@ -59,13 +64,18 @@ def search_vacancies(
     # Die öffentliche API nimmt einen Freitext-Wert an. Die Suchbegriffe werden
     # einzeln abgefragt, damit keine Profil-Stichwörter unbemerkt verloren gehen.
     found: dict[str, dict] = {}
+    errors: list[str] = []
     for term in normalized_terms:
         params: dict[str, str] = {"text": term, "taetigkeitsfeld": "3"}
         if location:
             params["ort"] = location
             if radius_km is not None:
                 params["umkreis"] = str(_radius_code(radius_km))
-        result = _get_json(f"{BASE_URL}/suche?{urlencode(params)}")
+        try:
+            result = _get_json(f"{BASE_URL}/suche?{urlencode(params)}")
+        except RuntimeError as exc:
+            errors.append(f"{term}: {exc}")
+            continue
         rows = result.get("results", [])
         if not isinstance(rows, list):
             continue
@@ -80,9 +90,17 @@ def search_vacancies(
         if len(found) >= limit:
             break
 
+    if len(errors) == len(normalized_terms):
+        raise RuntimeError("; ".join(errors)[:500])
+
     vacancies: list[dict] = []
+    failed: list[RuntimeError] = []
     for vacancy_id, metadata in list(found.items())[:limit]:
-        detail = _get_json(f"{BASE_URL}/stellenausschreibungen/{vacancy_id}")
+        try:
+            detail = _get_json(f"{BASE_URL}/stellenausschreibungen/{vacancy_id}")
+        except RuntimeError as exc:
+            failed.append(exc)
+            continue
         description = "\n\n".join(
             part for part in (
                 _plain_text(detail.get("stellenbeschreibung")),
@@ -101,7 +119,11 @@ def search_vacancies(
             "application_deadline": detail.get("bewerbungsfrist") or metadata.get("bewerbungsfrist"),
             "raw": detail,
         })
-    return vacancies
+    if failed:
+        if not vacancies:
+            raise failed[-1]
+        errors.append(f"{len(failed)} Stelle(n) nicht abrufbar: {failed[-1]}")
+    return Vacancies(vacancies, errors)
 
 
 def _radius_code(radius_km: int) -> int:
